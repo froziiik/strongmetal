@@ -73,6 +73,20 @@ const MAX_ARCHIVE_FILES: usize = 64;
 /// files fill what is left, so newer run files never push out a warm that fits (#207).
 const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Physical memory threshold at or below which pipeline archive caps scale down.
+const LOW_MEMORY_GIB: u64 = 16 * 1024 * 1024 * 1024;
+const LOW_MEMORY_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+const LOW_MEMORY_ARCHIVE_FILES: usize = 16;
+
+/// `(max_bytes, max_files)` for [`Archive::open`] given `physical_mem` in bytes.
+fn archive_limits(physical_mem: u64) -> (u64, usize) {
+    if physical_mem > 0 && physical_mem <= LOW_MEMORY_GIB {
+        (LOW_MEMORY_ARCHIVE_BYTES, LOW_MEMORY_ARCHIVE_FILES)
+    } else {
+        (MAX_ARCHIVE_BYTES, MAX_ARCHIVE_FILES)
+    }
+}
+
 /// An archive file at least this big is a warm (an offline `translate --cache`, about 800 MiB),
 /// kept ahead of run files by both caps. Files are never stamped on load (#193), so write age is
 /// all the caps can see: without this, a warm every run hits was the oldest file and went first
@@ -295,13 +309,16 @@ impl Archive {
         if baremetal_core::env_on("BAREMETAL_NO_PIPELINE_ARCHIVE") {
             return None;
         }
-        Self::open_in(dev, crate::disk::dir()?)
+        let (max_bytes, max_files) = archive_limits(crate::metal::physical_memory());
+        Self::open_in_limited(dev, crate::disk::dir()?, max_bytes, max_files)
     }
 
+    #[cfg(test)]
     fn open_in(dev: &Dev, dir: &std::path::Path) -> Option<Arc<Archive>> {
         Self::open_in_capped(dev, dir, MAX_ARCHIVE_BYTES)
     }
 
+    #[cfg(test)]
     fn open_in_capped(dev: &Dev, dir: &std::path::Path, max_bytes: u64) -> Option<Arc<Archive>> {
         Self::open_in_limited(dev, dir, max_bytes, MAX_ARCHIVE_FILES)
     }
@@ -2129,5 +2146,15 @@ mod tests {
         }));
         assert_eq!(b.save_within(Duration::from_millis(250)), 3, "the first write took the time the other adds had");
         *b.fault.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn archive_limits_scales_down_on_16_gib_hosts() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(archive_limits(8 * GIB), (LOW_MEMORY_ARCHIVE_BYTES, LOW_MEMORY_ARCHIVE_FILES));
+        assert_eq!(archive_limits(16 * GIB), (LOW_MEMORY_ARCHIVE_BYTES, LOW_MEMORY_ARCHIVE_FILES));
+        assert_eq!(archive_limits(24 * GIB), (MAX_ARCHIVE_BYTES, MAX_ARCHIVE_FILES));
+        assert_eq!(archive_limits(32 * GIB), (MAX_ARCHIVE_BYTES, MAX_ARCHIVE_FILES));
+        assert_eq!(archive_limits(0), (MAX_ARCHIVE_BYTES, MAX_ARCHIVE_FILES));
     }
 }

@@ -5211,3 +5211,87 @@ fn a_render_target_keeps_its_copy_without_the_switch_or_with_levels() {
         t.texture_released(mips as usize);
     });
 }
+
+#[test]
+fn identical_memory_only_textures_share_copy_with_cow_on_write() {
+    let Some(pool) = pool(9172, 16) else { return };
+    // Two distinct addresses in title memory with identical initial bytes (all zeros).
+    let (a, b) = (0usize, 65536usize);
+    pool.write(a, &vec![0u8; 4096]);
+    pool.write(b, &vec![0u8; 4096]);
+    let tex_a = crate::resource::test_texture_at(pool.va(a), (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+    let tex_b = crate::resource::test_texture_at(pool.va(b), (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+    with_title(|t| {
+        assert!(t.realize(tex_a as usize));
+        assert!(t.realize(tex_b as usize));
+        let jobs = t.jobs(vec![tex_a as usize, tex_b as usize]);
+        t.sync(jobs);
+        let live_after_share = t.copy_bytes();
+        let rc_a = std::rc::Rc::ptr_eq(&t.textures[&(tex_a as usize)].texture, &t.textures[&(tex_b as usize)].texture);
+        assert!(rc_a, "identical memory-only textures share one host texture");
+        assert_eq!(t.textures[&(tex_b as usize)].host_bytes, 0, "borrower counts zero extra bytes");
+        assert!(live_after_share > 0);
+
+        // Mutate tex_b's backing memory: sync should CoW tex_b to its own texture.
+        pool.write(b, &vec![0x7fu8; 4096]);
+        let jobs = t.jobs(vec![tex_b as usize]);
+        t.sync(jobs);
+        assert!(!std::rc::Rc::ptr_eq(&t.textures[&(tex_a as usize)].texture, &t.textures[&(tex_b as usize)].texture), "CoW gave tex_b a fresh texture");
+        assert!(t.textures[&(tex_b as usize)].host_bytes > 0, "CoW restored host_bytes on new texture");
+        assert!(t.copy_bytes() > live_after_share);
+
+        t.host.release_resource(tex_a as usize);
+        t.texture_released(tex_a as usize);
+        t.host.release_resource(tex_b as usize);
+        t.texture_released(tex_b as usize);
+    });
+}
+
+#[test]
+fn covered_reclaims_faster_under_budget_pressure() {
+    let Some(pool) = pool(9173, 16) else { return };
+    let total = crate::native::textures::COVERED_CHECKS * 2 + 16;
+    let mut keys = Vec::with_capacity(total);
+    for i in 0..total {
+        let k = crate::resource::test_texture_at(pool.va(i * 4096), (4, 4), 1, 28, Swizzle::LINEAR.0, 0) as usize;
+        keys.push(k);
+    }
+    with_title(|t| {
+        for &k in &keys {
+            assert!(t.realize(k));
+            t.covered.insert(k, k + 1);
+        }
+        // Put the title over budget so give_up_covered uses the 4x sweep limit.
+        t.set_texture_budget(1);
+        t.give_up_covered();
+        assert!(t.covered.is_empty(), "4x sweep cleared all {total} covered textures in one sync");
+        for &k in &keys {
+            t.host.release_resource(k);
+            t.texture_released(k);
+        }
+        t.set_texture_budget(0);
+    });
+}
+
+#[test]
+fn idle_unshown_render_target_evicted_over_budget() {
+    let Some(pool) = pool(9174, 8) else { return };
+    let rt = crate::resource::test_texture_at(pool.va(0), (64, 64), 1, 28, Swizzle::SW_64KB_D.0, 1) as usize;
+    with_title(|t| {
+        assert!(t.realize(rt));
+        assert!(t.textures.contains_key(&rt));
+        t.retired_epoch = 2;
+        if let Some(tracked) = t.textures.get_mut(&rt) {
+            tracked.last_named_epoch = 1;
+            tracked.used = 0;
+        }
+        t.budget.serial = 600;
+        t.set_texture_budget(1);
+        t.keep_to_budget();
+        assert!(!t.textures.contains_key(&rt), "idle unshown render target evicted past 512 submissions");
+        assert!(t.pending.contains_key(&rt), "kept in pending for re-realize if named later");
+        t.host.release_resource(rt);
+        t.texture_released(rt);
+        t.set_texture_budget(0);
+    });
+}

@@ -1418,6 +1418,8 @@ pub struct Tracked<B: ResourceBackend> {
     pool_origin: Option<(usize, u64)>,
     /// Last `gpu_epoch` at which this texture was named by a submission or `keep_heap_draw_sources`.
     pub(super) last_named_epoch: u64,
+    /// Whether this entry's `Rc<B::Texture>` participates in `Title::content_pool` sharing.
+    pub(super) shared_content: bool,
 }
 
 impl<B: ResourceBackend> Tracked<B> {
@@ -2313,6 +2315,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 host_bytes,
                 pool_origin,
                 last_named_epoch: 0,
+                shared_content: false,
             },
         );
         if switch::on(switch::REMIRROR) {
@@ -2417,6 +2420,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let mut first = false;
         if let Some(t) = self.textures.get_mut(&key) {
+            if t.shared_content {
+                Self::forget_content(&mut self.content_pool, t);
+            }
             first = !t.gpu_written;
             t.gpu_written = true;
             (t.hot_until, t.blank) = (0, false);
@@ -2472,6 +2478,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.unloaded.remove(&target);
         let mut first = false;
         if let Some(t) = self.textures.get_mut(&target) {
+            if t.shared_content {
+                Self::forget_content(&mut self.content_pool, t);
+            }
             first = !t.gpu_written;
             t.gpu_written = true;
             t.barrier_owned = true;
@@ -2612,6 +2621,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         *d = (*d).max(due);
         if let Some(t) = self.textures.get_mut(&view) {
+            if t.shared_content {
+                Self::forget_content(&mut self.content_pool, t);
+            }
             t.gpu_written = true;
         }
         static PAIRS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2697,6 +2709,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         t.texture = tex.clone();
         t.dropped = 0;
         t.host_bytes = new_host_bytes;
+        if t.shared_content {
+            Self::forget_content(&mut self.content_pool, t);
+        }
         self.budget.live = self.budget.live.saturating_sub(old_host_bytes) + new_host_bytes;
         self.trimmed.remove(&owner);
         // Another texture under this key: what is being read for the old one is not uploaded.
@@ -3096,7 +3111,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.covered_queue.is_empty() {
             self.covered_queue = self.covered.keys().copied().collect();
         }
-        let keys = self.covered_queue.split_off(self.covered_queue.len().saturating_sub(COVERED_CHECKS));
+        let limit = if self.budget.limit > 0 && self.budget.live > self.budget.limit {
+            COVERED_CHECKS * 4
+        } else {
+            COVERED_CHECKS
+        };
+        let keys = self.covered_queue.split_off(self.covered_queue.len().saturating_sub(limit));
         for k in keys {
             // Covered no more since the sweep began, or by another placement now.
             let Some(&by) = self.covered.get(&k) else { continue };
@@ -3105,7 +3125,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 continue;
             };
             if self.budget.named.contains_key(&k) || !self.holds_only_memory(k, t)
-                || Rc::strong_count(&t.texture) > 2
+                || (Rc::strong_count(&t.texture) > 2 && !(t.shared_content && t.host_bytes == 0))
                 || self.heap_read_lately(k)
             {
                 continue;
@@ -3883,6 +3903,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             blank_keys,
             glyph_keys,
             stats,
+            budget,
+            content_pool,
             #[cfg(target_os = "macos")]
             write_audit,
             ..
@@ -3986,7 +4008,48 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 };
                 record_watch_upload(key, &t.info, t.uploads, r.blank, reason);
             }
-            upload_levels(&host.backend, &t.texture, &levels);
+            let eligible = !t.info.render_target()
+                && !t.gpu_written
+                && t.info.flags & UNORDERED_ACCESS == 0
+                && !host.ever_unordered(key)
+                && t.in_title.is_none();
+            let share_desc = eligible
+                .then(|| t.info.host_desc_without(host.dropped_count(key)))
+                .flatten()
+                .filter(|d| !d.format.is_depth());
+            let share_key = share_desc
+                .as_ref()
+                .map(|d| (d.dim as u8, d.format, d.width, d.height, d.depth_or_layers, d.mips, t.info.layout.desc.swizzle.0, r.hash));
+            let mut reused_shared = false;
+            if Rc::strong_count(&t.texture) <= 2
+                && let Some(skey) = &share_key
+                && let Some(shared) = content_pool.get(skey).and_then(std::rc::Weak::upgrade)
+            {
+                if !Rc::ptr_eq(&shared, &t.texture) {
+                    budget.live = budget.live.saturating_sub(t.host_bytes);
+                    t.host_bytes = 0;
+                    t.texture = shared;
+                    t.shared_content = true;
+                    host.register_texture(key, &t.texture);
+                    if switch::on(switch::REMIRROR) {
+                        host.remirror_shown(key);
+                    }
+                }
+                reused_shared = true;
+            }
+            if !reused_shared {
+                if let Some(desc) = &share_desc {
+                    Self::cow_shared_texture(host, budget, key, t, desc);
+                }
+                if t.shared_content {
+                    Self::forget_content(content_pool, t);
+                }
+                upload_levels(&host.backend, &t.texture, &levels);
+                if let Some(skey) = share_key {
+                    content_pool.insert(skey, Rc::downgrade(&t.texture));
+                    t.shared_content = true;
+                }
+            }
             barrier_mapped.remove(&key);
             t.last = Some(r.hash);
             match detiled {
@@ -4565,7 +4628,53 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// access), that no heap entry shows and no recorded or submitted work holds (the host's two
     /// references are all there are: `Title::textures` and the host's resources).
     fn evictable(&self, key: usize, t: &Tracked<B>) -> bool {
-        self.holds_only_memory(key, t) && Rc::strong_count(&t.texture) <= 2 && !self.host.texture_in_use(key) && !self.heap_read_lately(key)
+        self.holds_only_memory(key, t)
+            && (Rc::strong_count(&t.texture) <= 2 || (t.shared_content && t.host_bytes == 0))
+            && !self.host.texture_in_use(key)
+            && !self.heap_read_lately(key)
+    }
+
+    fn forget_content(
+        content_pool: &mut HashMap<(u8, Format, usize, usize, usize, usize, u32, crate::native::content_hash::Hash), std::rc::Weak<B::Texture>>,
+        t: &mut Tracked<B>,
+    ) {
+        t.shared_content = false;
+        if let Some(prev) = t.last
+            && let Some(d) = t.info.host_desc_without(t.dropped)
+        {
+            let key = (d.dim as u8, d.format, d.width, d.height, d.depth_or_layers, d.mips, t.info.layout.desc.swizzle.0, prev);
+            if content_pool.get(&key).and_then(std::rc::Weak::upgrade).is_some_and(|rc| Rc::ptr_eq(&rc, &t.texture)) {
+                content_pool.remove(&key);
+            }
+        }
+    }
+
+    /// Breaks content-pool sharing for `t` before a mutation (CPU rewrite) if other
+    /// keys still hold a reference to `t.texture`.
+    fn cow_shared_texture(
+        host: &super::host::NativeHost<B>,
+        budget: &mut Budget,
+        key: usize,
+        t: &mut Tracked<B>,
+        desc: &TextureDesc,
+    ) {
+        if !t.shared_content || Rc::strong_count(&t.texture) <= 2 {
+            return;
+        }
+        if let Ok(fresh) = host.texture(desc) {
+            let new_bytes = match host.backend.texture_bytes(&fresh) {
+                0 => host_texture_bytes(desc),
+                b => b,
+            };
+            budget.live = budget.live.saturating_sub(t.host_bytes).saturating_add(new_bytes);
+            t.host_bytes = new_bytes;
+            t.texture = fresh;
+            t.shared_content = false;
+            host.register_texture(key, &t.texture);
+            if switch::on(switch::REMIRROR) {
+                host.remirror_shown(key);
+            }
+        }
     }
 
     /// Whether copy `t` (title texture `key`) holds only what title memory does: a sampled texture
@@ -4835,7 +4944,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // default because compute dispatches or missed bindless reads can sample an unchanged
         // heap entry after it is cleared.
         const COLD_HEAP_IDLE: u64 = 128;
-        let (mut candidates, mut cold_heap, mut shown) = (Vec::new(), Vec::new(), 0);
+        const IDLE_TARGET_SUBMISSIONS: u64 = 512;
+        let (mut candidates, mut cold_heap, mut idle_targets, mut shown) = (Vec::new(), Vec::new(), Vec::new(), 0);
         let keys: Vec<usize> = self.textures.keys().copied().collect();
         for key in keys {
             let t = &self.textures[&key];
@@ -4856,25 +4966,44 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         && serial.saturating_sub(t.used) >= COLD_HEAP_IDLE
                     {
                         cold_heap.push((key, t.host_bytes, t.used));
+                    } else if !self.holds_only_memory(key, t) {
+                        self.textures.get_mut(&key).expect("listed").used = serial;
                     }
                 } else {
                     self.textures.get_mut(&key).expect("listed").used = serial;
                 }
+            } else if (t.info.render_target() || t.info.desc().is_some_and(|d| d.format.is_depth()))
+                && Rc::strong_count(&t.texture) <= 2
+                && !self.heap_read_lately(key)
+                && self.retired_epoch > 0
+                && t.last_named_epoch < self.retired_epoch
+                && serial.saturating_sub(t.used) >= IDLE_TARGET_SUBMISSIONS
+            {
+                idle_targets.push((key, t.host_bytes, t.used));
             }
         }
         let evictable: u64 = candidates.iter().map(|c| c.1).sum();
         if check {
+            self.content_pool.retain(|_, w| w.strong_count() > 0);
             // shortcut: evict down to a 90% low-water mark so subsequent frames do not thrash
             // right at the budget boundary.
             let low_water = self.budget.limit - self.budget.limit.div_ceil(10);
             let target_free = self.budget.live.saturating_sub(low_water).max(over);
             let mut to_evict = choose_evictions(candidates, target_free);
-            let freed_unshown: u64 = to_evict
+            let mut freed: u64 = to_evict
                 .iter()
                 .filter_map(|k| self.textures.get(k).map(|t| t.host_bytes))
                 .sum();
-            if freed_unshown < target_free && !cold_heap.is_empty() {
-                to_evict.extend(choose_evictions(cold_heap, target_free - freed_unshown));
+            if freed < target_free && !cold_heap.is_empty() {
+                let extra = choose_evictions(cold_heap, target_free - freed);
+                freed += extra
+                    .iter()
+                    .filter_map(|k| self.textures.get(k).map(|t| t.host_bytes))
+                    .sum::<u64>();
+                to_evict.extend(extra);
+            }
+            if freed < target_free && !idle_targets.is_empty() {
+                to_evict.extend(choose_evictions(idle_targets, target_free - freed));
             }
             for key in to_evict {
                 let t = self.textures.get(&key).expect("a candidate");
@@ -5795,6 +5924,7 @@ mod tests {
             host_bytes: 0,
             pool_origin: None,
             last_named_epoch: 0,
+            shared_content: false,
         };
 
         // 1. Explicit trace removing entries after wraparound (`cursor = 4` on 6 entries `[0..6]`,
@@ -5959,6 +6089,7 @@ mod tests {
                         host_bytes: 0,
                         pool_origin: None,
                         last_named_epoch: 0,
+                        shared_content: false,
                     },
                 )
             })
@@ -6075,7 +6206,7 @@ mod offlock_probe_tests {
             #[cfg(target_os = "macos")]
             target_views: Vec::new(),
             gpu_written: false, barrier_owned: false, used: 0,
-            dropped: 0, host_bytes: 0, pool_origin: None, last_named_epoch: 0,
+            dropped: 0, host_bytes: 0, pool_origin: None, last_named_epoch: 0, shared_content: false,
         }
     }
 

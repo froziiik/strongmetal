@@ -78,9 +78,10 @@ pub(crate) struct Shader {
     container: Mutex<Vec<u8>>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
-    /// Its standalone translation for the native host.
+    /// Its standalone translation for the native host. Cleared once compiled into a pipeline
+    /// (when the disk cache can reload it) so prewarmed DXIL does not stay resident for the run.
     #[cfg(target_os = "macos")]
-    native: std::sync::OnceLock<Result<Arc<baremetal_shader::emit::HostShader>, String>>,
+    native: Mutex<Option<Result<Arc<baremetal_shader::emit::HostShader>, String>>>,
     /// Its translation for rectangle lists (guessed vertex shaders; made at the first such draw).
     #[cfg(target_os = "macos")]
     rect: std::sync::OnceLock<Result<Arc<baremetal_shader::emit::HostShader>, String>>,
@@ -315,7 +316,7 @@ impl Shader {
             #[cfg(windows)]
             translated: OnceLock::new(),
             #[cfg(target_os = "macos")]
-            native: std::sync::OnceLock::new(),
+            native: Mutex::new(None),
             #[cfg(target_os = "macos")]
             rect: std::sync::OnceLock::new(),
             #[cfg(target_os = "macos")]
@@ -336,11 +337,38 @@ impl Shader {
 
     /// The translation for the native host, made on first use; the reason if there is none.
     #[cfg(target_os = "macos")]
-    pub(crate) fn native(&self) -> Result<&Arc<baremetal_shader::emit::HostShader>, &str> {
-        self.native
-            .get_or_init(|| self.translate_native(crate::prewarm::kept_dir().as_deref()))
-            .as_ref()
-            .map_err(String::as_str)
+    pub(crate) fn native(&self) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
+        {
+            let slot = self.native.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(res) = slot.as_ref() {
+                return res.clone();
+            }
+        }
+        let made = self.translate_native(crate::prewarm::kept_dir().as_deref());
+        let mut slot = self.native.lock().unwrap_or_else(|e| e.into_inner());
+        slot.get_or_insert(made).clone()
+    }
+
+    /// Drops the cached `HostShader` (and its DXIL) once a Metal pipeline is compiled, keeping
+    /// refusals (`Err`) cached and leaving `native_ready()` true so the disk cache serves any
+    /// later reload.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn release_native(&self) {
+        if baremetal_core::switch_on!(baremetal_core::switches::DUMP_ALL_SHADERS)
+            || crate::shader_cache::first_binds_file().is_none()
+        {
+            return;
+        }
+        self.clear_native_if_ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clear_native_if_ok(&self) {
+        let mut slot = self.native.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(Result::is_ok) {
+            *slot = None;
+            self.ahead.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -513,7 +541,8 @@ impl Shader {
     /// Whether the translation for the native host is made (or refused) already, or in the disk
     /// cache, where `native()` reads it without translating.
     pub(crate) fn native_ready(&self) -> bool {
-        self.native.get().is_some() || self.ahead.load(std::sync::atomic::Ordering::Relaxed)
+        self.ahead.load(std::sync::atomic::Ordering::Relaxed)
+            || self.native.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     /// The prewarm pool's work on this shader: its translation made, and kept
@@ -521,11 +550,13 @@ impl Shader {
     fn warm(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let dumping = baremetal_core::switch_on!(baremetal_core::switches::DUMP_ALL_SHADERS);
-        if self.native.get().is_some() || keeps_translation(self.wanted.load(Relaxed), true, dumping) {
+        if self.native.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            || keeps_translation(self.wanted.load(Relaxed), true, dumping)
+        {
             return self.native().map_or(0, |h| h.dxil.len());
         }
         let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        if self.native.get().is_some() || container.is_empty() {
+        if self.native.lock().unwrap_or_else(|e| e.into_inner()).is_some() || container.is_empty() {
             return 0;
         }
         crate::native::shaders::keep(&container);
@@ -541,7 +572,10 @@ impl Shader {
             // No disk cache: keep what was made, as `native()` would have.
             drop(container);
             let held = made.as_ref().map_or(0, |h| h.dxil.len());
-            let _ = self.native.set(made.map(Arc::new));
+            let mut slot = self.native.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(made.map(Arc::new));
+            }
             return held;
         }
         drop(container);
@@ -1946,10 +1980,10 @@ mod tests {
     fn registered_shaders_translate_ahead() {
         let s = shader("prewarm-test", b"not a container, prewarm test");
         let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while s.native.get().is_none() && std::time::Instant::now() < end {
+        while s.native.lock().unwrap().is_none() && std::time::Instant::now() < end {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(s.native.get().is_some_and(|r| r.is_err()));
+        assert!(s.native.lock().unwrap().as_ref().is_some_and(|r| r.is_err()));
     }
 
     #[test]
@@ -1968,7 +2002,7 @@ mod tests {
         assert!(!s.native_ready());
         s.ahead.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(s.native_ready());
-        assert!(s.native.get().is_none(), "nothing held in memory");
+        assert!(s.native.lock().unwrap().is_none(), "nothing held in memory");
     }
 
     #[cfg(target_os = "macos")]
@@ -2601,5 +2635,25 @@ mod pieces_tests {
         record[16..24].copy_from_slice(&0u64.to_le_bytes());
         // SAFETY: as above.
         assert!(unsafe { compute_container(Some(&root), record.as_ptr()) }.is_none());
+    }
+
+    #[test]
+    fn releasing_native_clears_dxil_and_keeps_ready() {
+        let code: Vec<u8> = [0xF800_100Fu32, 0x0001_0100, 0xF800_1811, 0x0000_0002, 0xBF81_0000]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let mut meta = [0; 0x10];
+        meta[12] = 0x40;
+        let c = baremetal_shader::emit::graphics::container(baremetal_shader::native::HwStage::Ps, &code, &meta).unwrap();
+        let s = shader("pixel", &c);
+        let first = s.native().expect("translates");
+        assert!(s.native_ready());
+        assert!(s.native.lock().unwrap().is_some());
+        s.clear_native_if_ok();
+        assert!(s.native.lock().unwrap().is_none(), "cached DXIL released");
+        assert!(s.native_ready(), "remains marked ready");
+        let second = s.native().expect("re-translates or reloads");
+        assert_eq!(first.dxil, second.dxil);
     }
 }
