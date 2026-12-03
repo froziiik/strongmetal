@@ -727,7 +727,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         NativeHost {
             backend,
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
-            span_prune: baremetal_core::switches::SPAN_PRUNE.on(),
+            span_prune: baremetal_core::env_flag(
+                baremetal_core::switches::SPAN_PRUNE.name,
+                #[cfg(all(target_os = "macos", not(test)))]
+                {
+                    baremetal_metal::low_memory_host()
+                },
+                #[cfg(not(all(target_os = "macos", not(test))))]
+                {
+                    false
+                },
+            ),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
             cache_keep: mirror_cache::keep_untouched(),
             mirror_cache: RefCell::default(),

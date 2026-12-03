@@ -438,10 +438,15 @@ fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) ->
                     metal.recommended_working_set(),
                     (gpu_optimal + standard) as u64,
                 );
-                let budget = super::textures::texture_budget(
-                    baremetal_core::switches::METAL_TEXTURE_BUDGET_MB.var().ok().as_deref(),
-                    suggested,
-                );
+                let budget_var = baremetal_core::switches::METAL_TEXTURE_BUDGET_MB.var().ok();
+                let budget = if cfg!(all(target_os = "macos", not(test)))
+                    && budget_var.is_none()
+                    && baremetal_metal::low_memory_host()
+                {
+                    1536 << 20
+                } else {
+                    super::textures::texture_budget(budget_var.as_deref(), suggested)
+                };
                 tracing::info!(
                     console = console.name(),
                     title_memory_mib = (gpu_optimal + standard) / (1 << 20),
@@ -3614,7 +3619,11 @@ fn make_host_pipe(
             // regardless of the stream's stage order or which pixel shader it pairs with.
             (Some(g), Ok(linked)) => {
                 let more: Vec<&baremetal_shader::emit::HostShader> = linked.passes[1..].iter().map(|p| &**p).collect();
-                t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, &format!("mesh {}", mesh.hash))
+                let pipe = t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, &format!("mesh {}", mesh.hash));
+                if matches!(pipe, Pipe::Render(..)) {
+                    mesh.release_linked(pixel);
+                }
+                pipe
             }
             (_, Err(e)) => {
                 t.refused_translation(&name, e);

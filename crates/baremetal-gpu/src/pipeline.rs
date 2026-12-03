@@ -240,13 +240,12 @@ fn prewarm(shader: &Arc<Shader>) {
 }
 
 /// Whether the prewarm pool keeps a shader's translation in memory rather than only putting it
-/// in the disk cache: when it is `wanted` ([`Shader::wanted`]), when there is no disk cache to
-/// read it back from, and when every container is being dumped (`BAREMETAL_DUMP_ALL_SHADERS`,
-/// which `native()` does). The game registers some 16,000 shaders and binds a fraction of them;
-/// their DXIL, about 1 GiB, otherwise stays for the whole run.
+/// in the disk cache: when there is no disk cache to read it back from, or when every container
+/// is being dumped (`BAREMETAL_DUMP_ALL_SHADERS`). Leaving disk-cached `first_binds` in the disk
+/// cache avoids pinning ~220–243 MiB of DXIL in RAM before pipelines are even needed.
 #[cfg(any(test, target_os = "macos"))]
-fn keeps_translation(wanted: bool, disk_cache: bool, dumping: bool) -> bool {
-    wanted || !disk_cache || dumping
+fn keeps_translation(_wanted: bool, disk_cache: bool, dumping: bool) -> bool {
+    !disk_cache || dumping
 }
 
 /// Inspect both archive DXIL/XDAT and the native host's ACCC/FSPX pieces, through
@@ -536,6 +535,29 @@ impl Shader {
             Ok(linked)
         })
         .clone()
+    }
+
+    /// Drops the cached `Linked` DXIL for `(self, pixel)` once a Metal pipeline is compiled,
+    /// keeping refusals (`Err`) cached so refused pairs are not re-linked.
+    pub(crate) fn release_linked(&self, pixel: Option<&Shader>) {
+        if baremetal_core::switch_on!(baremetal_core::switches::DUMP_ALL_SHADERS)
+            || crate::shader_cache::first_binds_file().is_none()
+        {
+            return;
+        }
+        self.clear_linked_if_ok(pixel);
+    }
+
+    fn clear_linked_if_ok(&self, pixel: Option<&Shader>) {
+        let key = self.linked_key(pixel);
+        let mut slots = linked_slots().lock().unwrap_or_else(|e| e.into_inner());
+        if slots
+            .get(&key)
+            .and_then(|slot| slot.get())
+            .is_some_and(Result::is_ok)
+        {
+            slots.remove(&key);
+        }
     }
 
     /// Whether the translation for the native host is made (or refused) already, or in the disk
@@ -1989,9 +2011,36 @@ mod tests {
     #[test]
     fn the_prewarm_pool_keeps_only_translations_it_cannot_read_back() {
         assert!(!keeps_translation(false, true, false), "a shader no one waits for: disk cache only");
-        assert!(keeps_translation(true, true, false), "an early first bind or a put-off pipeline's");
+        assert!(!keeps_translation(true, true, false), "first_binds also reads from disk cache to save RAM");
         assert!(keeps_translation(false, false, false), "no disk cache to read it back from");
         assert!(keeps_translation(false, true, true), "dumping every container");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn releasing_linked_drops_ok_entries_and_keeps_errors() {
+        let m = Shader::for_test("mesh", b"not a mesh container");
+        let p = Shader::for_test("pixel", b"not a pixel container");
+        assert!(m.native_linked(Some(&p)).is_err());
+        assert!(m.linked_in_memory(Some(&p)));
+        m.clear_linked_if_ok(Some(&p));
+        assert!(m.linked_in_memory(Some(&p)), "refusal stays cached");
+
+        let ok_m = Shader::for_test("mesh", b"ok mesh key");
+        let ok_key = ok_m.linked_key(None);
+        {
+            let mut slots = linked_slots().lock().unwrap();
+            let cell = Arc::new(OnceLock::new());
+            let _ = cell.set(Ok(Linked {
+                passes: Vec::new(),
+                pixel: None,
+                fit: baremetal_shader::emit::Fitted::AsLinked,
+            }));
+            slots.insert(ok_key, cell);
+        }
+        assert!(ok_m.linked_in_memory(None));
+        ok_m.clear_linked_if_ok(None);
+        assert!(!ok_m.linked_in_memory(None), "Ok entry released");
     }
 
     /// A translation in the disk cache counts as made: a pipeline is not put off for it.

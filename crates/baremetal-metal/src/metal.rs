@@ -535,6 +535,15 @@ pub(crate) fn physical_memory() -> u64 {
     if read == 0 { bytes } else { 0 }
 }
 
+/// Physical memory threshold (16 GiB) at or below which low-memory defaults apply.
+pub const LOW_MEMORY_THRESHOLD: u64 = 16 * 1024 * 1024 * 1024;
+
+/// Whether this Mac has 16 GiB or less of physical memory.
+pub fn low_memory_host() -> bool {
+    let mem = physical_memory();
+    mem > 0 && mem <= LOW_MEMORY_THRESHOLD
+}
+
 /// `(the heaps' residency sets, the pool's set on the queues)` for `BAREMETAL_METAL_RESIDENCY_SETS`
 /// (`asked`) on a Mac with `memory` bytes.
 ///
