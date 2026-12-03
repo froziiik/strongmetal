@@ -607,7 +607,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             trimmed: Default::default(),
             trimmed_queue: Vec::new(),
             trimmed_pool_gen: 0,
-            cold_heap_evict: std::env::var("BAREMETAL_COLD_HEAP_EVICT").as_deref() == Ok("1"),
+            cold_heap_evict: baremetal_core::env_flag(
+                "BAREMETAL_COLD_HEAP_EVICT",
+                #[cfg(all(target_os = "macos", not(test)))]
+                {
+                    baremetal_metal::low_memory_host()
+                },
+                #[cfg(not(all(target_os = "macos", not(test))))]
+                {
+                    false
+                },
+            ),
             gpu_epoch: 0,
             retired_epoch: 0,
             queue_fences: HashMap::new(),

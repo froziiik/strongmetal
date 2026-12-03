@@ -49,11 +49,15 @@ Key interactions observed in the logs:
 ## 4. Code-Side RAM Reductions (`perf` branch)
 
 1. **Scaled `MTLBinaryArchive` caps on ≤16 GiB Macs** (`crates/baremetal-metal/src/archive.rs`):
-   - `archive_limits(physical_memory)` caps loaded archives at **512 MiB / 16 files** on ≤16 GiB hosts (down from 2 GiB / 64 files on ≥24 GiB hosts).
-2. **Release prewarmed DXIL after pipeline compilation** (`crates/baremetal-gpu/src/pipeline.rs`, `crates/baremetal-gpu/src/native/glue.rs`):
-   - `Shader::native` is stored in a `Mutex<Option<...>>` and `Shader::release_native()` drops the `HostShader` (and its `dxil` buffer, ~220–243 MiB across `first_binds`) once a Metal pipeline is compiled when the disk cache is active, while keeping refusals cached and `native_ready()` true.
+   - `archive_limits(physical_memory)` caps loaded archives at **256 MiB / 8 files** on ≤16 GiB hosts (down from 2 GiB / 64 files on ≥24 GiB hosts).
+2. **Disk-only prewarm for `first_binds` & release of compiled DXIL** (`crates/baremetal-gpu/src/pipeline.rs`, `crates/baremetal-gpu/src/native/glue.rs`):
+   - `keeps_translation` no longer keeps `first_binds` DXIL (~220–243 MiB across ~6,600 shaders) resident in RAM when the disk cache is enabled.
+   - `Shader::release_native()` drops standalone `HostShader` DXIL and `Shader::release_linked()` drops `Linked` mesh+pixel DXIL once Metal pipeline compilation succeeds, while keeping refusals cached and `native_ready()` true.
 3. **Content-hash & blank texture sharing with copy-on-write** (`crates/baremetal-gpu/src/native/textures.rs`, `title.rs`):
-   - Memory-only sampled textures with identical `(TextureDesc, content_hash)` (including blank uploads) share a single `Rc<B::Texture>` via `Title::content_pool` and count zero extra bytes on borrowers, with automatic copy-on-write if either backing memory or GPU state mutates.
+   - Memory-only sampled textures with identical `(dim, format, width, height, depth_or_layers, mips, swizzle, content_hash)` (including blank uploads) share a single `Rc<B::Texture>` via `Title::content_pool` and count zero extra bytes on borrowers, with automatic copy-on-write if backing memory mutates.
 4. **Faster covered reclamation & idle unshown RT/depth eviction** (`crates/baremetal-gpu/src/native/textures.rs`):
    - `give_up_covered()` sweeps `4 * COVERED_CHECKS` entries per sync while over the texture budget.
-   - `keep_to_budget()` evicts unshown, unreferenced render-target and depth textures that have been idle for at least 512 submissions past a retired GPU epoch when memory-only evictions do not reach the target free size.
+   - `keep_to_budget()` evicts unshown, unreferenced render-target and depth textures idle for at least 512 submissions past a retired GPU epoch when memory-only evictions do not reach the target free size, and shrinks `probe_buf` back to 1 MiB if it grew past 4 MiB.
+5. **Automatic ≤16 GiB low-memory defaults & preset fix** (`crates/baremetal-metal/src/metal.rs`, `baremetal-gpu/src/native/`, `apps/macos-launcher/presets/2-best-picture.json`):
+   - On Macs with ≤16 GiB RAM (`baremetal_metal::low_memory_host()`), `BAREMETAL_METAL_TEXTURE_BUDGET_MB=1536`, `BAREMETAL_COLD_HEAP_EVICT=1`, `BAREMETAL_SPAN_PRUNE=1`, `BAREMETAL_TARGETS_IN_TITLE=1`, and `BAREMETAL_PLACED_SHARE=1` now default on unless explicitly overridden via environment variables.
+   - Removed `"BAREMETAL_METAL_RESIDENCY_SETS": "1"` from `apps/macos-launcher/presets/2-best-picture.json` so 16 GiB Macs do not pin ~11.3 GiB in residency sets.

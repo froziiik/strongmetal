@@ -75,8 +75,8 @@ const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Physical memory threshold at or below which pipeline archive caps scale down.
 const LOW_MEMORY_GIB: u64 = 16 * 1024 * 1024 * 1024;
-const LOW_MEMORY_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
-const LOW_MEMORY_ARCHIVE_FILES: usize = 16;
+const LOW_MEMORY_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const LOW_MEMORY_ARCHIVE_FILES: usize = 8;
 
 /// `(max_bytes, max_files)` for [`Archive::open`] given `physical_mem` in bytes.
 fn archive_limits(physical_mem: u64) -> (u64, usize) {

@@ -8,7 +8,6 @@
   "quick": { "quality": "performance", "warmup": "smooth", "mute": false },
   "switches": {
     "BAREMETAL_CONSOLE_PIPELINES": "0",
-    "BAREMETAL_METAL_RESIDENCY_SETS": "1",
     "BAREMETAL_TEXTURE_DROP_TOP_MIP": "1",
     "BAREMETAL_UPSCALER": "6"
   }

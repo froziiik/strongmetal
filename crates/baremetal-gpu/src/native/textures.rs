@@ -128,9 +128,18 @@ pub(super) mod switch {
     pub fn on(bit: u32) -> bool {
         static ENV: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         let env = *ENV.get_or_init(|| {
+            #[cfg(all(target_os = "macos", not(test)))]
+            let default_on = DEFAULT_ON
+                | if baremetal_metal::low_memory_host() {
+                    TARGETS_IN_TITLE | SHARE
+                } else {
+                    0
+                };
+            #[cfg(not(all(target_os = "macos", not(test))))]
+            let default_on = DEFAULT_ON;
             let bits = NAMES
                 .iter()
-                .filter(|(n, b)| baremetal_core::env_flag(n, DEFAULT_ON & b != 0))
+                .filter(|(n, b)| baremetal_core::env_flag(n, default_on & b != 0))
                 .fold(0, |a, (_, b)| a | b);
             if bits != 0 {
                 let on: Vec<&str> = NAMES.iter().filter(|(_, b)| bits & b != 0).map(|(n, _)| *n).collect();
@@ -4985,6 +4994,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let evictable: u64 = candidates.iter().map(|c| c.1).sum();
         if check {
             self.content_pool.retain(|_, w| w.strong_count() > 0);
+            if self.probe_buf.capacity() > (4 << 20) {
+                self.probe_buf.clear();
+                self.probe_buf.shrink_to(1 << 20);
+            }
             // shortcut: evict down to a 90% low-water mark so subsequent frames do not thrash
             // right at the budget boundary.
             let low_water = self.budget.limit - self.budget.limit.div_ceil(10);
