@@ -131,7 +131,7 @@ pub(super) mod switch {
             #[cfg(all(target_os = "macos", not(test)))]
             let default_on = DEFAULT_ON
                 | if baremetal_metal::low_memory_host() {
-                    TARGETS_IN_TITLE | SHARE
+                    SHARE
                 } else {
                     0
                 };
