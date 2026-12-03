@@ -26,6 +26,8 @@ pub struct Metal {
     pub(crate) pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
     pub(crate) counts: std::cell::Cell<ResidencyCounts>,
+    /// Reusable per-encoder scratch (`UsedResources`, batch buffer, root args).
+    pub(crate) encoder_scratch: std::cell::RefCell<crate::gfx::EncoderScratch>,
     /// Compiled pipelines kept across runs, opened at the first pipeline (when the cache folder is set).
     pub(crate) archive: std::cell::OnceCell<Option<std::sync::Arc<crate::archive::Archive>>>,
     /// Compute pipelines being made on threads of their own (`create_compute_pipeline_within`),
@@ -635,6 +637,7 @@ impl Metal {
             pool_sets,
             pool_set: Default::default(),
             counts: Default::default(),
+            encoder_scratch: Default::default(),
             archive: Default::default(),
             compiling: Default::default(),
             compiling_render: Default::default(),

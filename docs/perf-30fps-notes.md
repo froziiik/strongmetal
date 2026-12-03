@@ -20,9 +20,16 @@ While late-run loading/intro frames had medians of 45.9–48.3 ms, filtering spe
 ## 2. Code-Level Optimizations Implemented on `perf`
 
 - **Per-encoder `useResource` deduplication & batching (`crates/baremetal-metal/src/gfx.rs`)**:
-  - Added `UsedResources` tracking per compute and render encoder (`SentRender::used` and `encode_compute`), deduplicating `d.resources`, `StaticSamplers::table`, `d.indirect`, `d.vertex_buffers`, `d.index_buffer`, and gate record/count buffers by `(ptr, usage, stages)` so a resource already covered in the encoder skips redundant Metal `useResource` calls.
-  - Batched per-draw/per-dispatch `d.resources` and gate buffers into single `useResources_count_usage` / `useResources_count_usage_stages` calls instead of one ObjC call per buffer.
-  - Verified with unit test `gfx::tests::used_resources_deduplicates_subset_and_upgrades_superset`.
+  - Added `UsedResources` tracking per compute and render encoder (`encode_compute`, `encode_render`), deduplicating `d.resources`, `StaticSamplers::table`, `d.indirect`, `d.vertex_buffers`, `d.index_buffer`, and gate record/count buffers by `(ptr, usage, stages)` so a resource already covered in the encoder skips redundant Metal `useResource` calls.
+  - Batched per-dispatch/per-draw `d.resources` and gate buffers into single `useResources_count_usage` / `useResources_count_usage_stages` calls instead of one ObjC call per buffer.
+  - Verified with unit test `gfx::unaligned_typed_view_tests::used_resources_deduplicates_subset_and_upgrades_superset`.
+- **Zero-alloc Metal encoding & state deduplication (`crates/baremetal-metal/src/gfx.rs`, `metal.rs`)**:
+  - Added reusable `EncoderScratch` on `Metal` (`UsedResources`, `res_batch`, `root_scratch`) so compute and render passes avoid per-pass hash-map/vector heap allocations.
+  - Replaced per-draw `Vec<u8>` allocation and `table.gpuAddress()` ObjC call in `StaticSamplers::args` with `StaticSamplers::args_into` using cached `gpu_address` and `root_scratch` (verified by `patch_static_sampler_args_reuses_scratch_and_extends_if_short`).
+  - Added `index_type` and `vertex_buffers` state deduplication to `SentRender` to skip redundant `setVertexBytes` (`UNIFORMS`) and `setVertexBuffer_offset_atIndex` calls.
+- **`PoolTable` `RwLock` & `fast_hash` signature cache (`crates/baremetal-gpu/src/native/memory.rs`)**:
+  - Switched `PoolTable.inner` from `Mutex` to `RwLock` and moved the `signature()` cache to a separate `Mutex` with `fast_hash::HashMap` so concurrent `read_plain`, `resolve`, `resolve_prefix`, and `signature` calls across `PROBES_ASYNC`, `TEXTURE_HELPERS`, and `PACKET_PREP` workers no longer serialize against each other.
+  - Verified with `concurrent_plain_reads_and_signatures_stay_consistent`.
 
 ## 3. Defaults Enabled on `perf` (`apply_perf_defaults` in `apps/baremetal/src/main.rs`)
 

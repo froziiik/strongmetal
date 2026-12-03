@@ -710,21 +710,32 @@ pub struct RenderPipeline {
 /// left the window black at the title's present pass (Native-Baremetal-macOS #26).
 pub(crate) struct StaticSamplers {
     table: Retained<ProtocolObject<dyn MTLBuffer>>,
+    gpu_address: [u8; 8],
     offset: usize,
     /// The table holds only their resource IDs.
     _samplers: Vec<Retained<ProtocolObject<dyn MTLSamplerState>>>,
 }
 
+fn patch_static_sampler_args<'a>(
+    offset: usize,
+    gpu_address: [u8; 8],
+    root: &'a [u8],
+    scratch: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    scratch.clear();
+    scratch.extend_from_slice(root);
+    if scratch.len() < offset + 8 {
+        scratch.resize(offset + 8, 0);
+    }
+    scratch[offset..offset + 8].copy_from_slice(&gpu_address);
+    scratch.as_slice()
+}
+
 impl StaticSamplers {
-    /// `root` with the table's address at its offset.
-    fn args<'a>(t: Option<&Self>, root: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
-        let Some(t) = t else { return root.into() };
-        let mut v = root.to_vec();
-        if v.len() < t.offset + 8 {
-            v.resize(t.offset + 8, 0);
-        }
-        v[t.offset..t.offset + 8].copy_from_slice(&t.table.gpuAddress().to_le_bytes());
-        v.into()
+    /// `root` with the table's address at its offset, reusing `scratch` when patched.
+    fn args_into<'a>(t: Option<&Self>, root: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
+        let Some(t) = t else { return root };
+        patch_static_sampler_args(t.offset, t.gpu_address, root, scratch)
     }
 
     fn table(t: Option<&Self>) -> Option<&ProtocolObject<dyn MTLResource>> {
@@ -1677,8 +1688,10 @@ impl Metal {
             }
             samplers.push(s);
         }
+        let gpu_address = table.gpuAddress().to_le_bytes();
         Ok(Some(StaticSamplers {
             table,
+            gpu_address,
             offset,
             _samplers: samplers,
         }))
@@ -1692,8 +1705,9 @@ impl Metal {
         statics: Option<&StaticSamplers>,
         bound_heaps: &mut [Option<usize>; 2],
         used: &mut UsedResources,
+        root_scratch: &mut Vec<u8>,
     ) {
-        let root = StaticSamplers::args(statics, &root.0);
+        let root = StaticSamplers::args_into(statics, &root.0, root_scratch);
         if !root.is_empty() {
             // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
             unsafe {
@@ -1734,33 +1748,38 @@ impl Metal {
         d: &Draw<'_, Metal>,
         bound_heaps: &mut [Option<(usize, u8)>; 2],
         used: &mut UsedResources,
+        root_scratch: &mut Vec<u8>,
     ) {
         let (root, heaps, pipeline) = (&d.root, &d.heaps, d.pipeline);
         let mesh = pipeline.mesh.as_ref();
         let fragment = d.fragment_root.as_ref().unwrap_or(root);
         let object = d.object_root.as_ref().unwrap_or(root);
         let (vs, ps, os) = (pipeline.vs_static.as_ref(), pipeline.ps_static.as_ref(), pipeline.object_static.as_ref());
-        let (root, fragment, object) = (
-            StaticSamplers::args(vs, &root.0),
-            StaticSamplers::args(ps, &fragment.0),
-            StaticSamplers::args(os, &object.0),
-        );
         // SAFETY: setBytes copies the bytes before returning.
         unsafe {
-            if !root.is_empty() {
-                let p = NonNull::new(root.as_ptr().cast_mut().cast()).unwrap();
+            let root_bytes = StaticSamplers::args_into(vs, &root.0, root_scratch);
+            if !root_bytes.is_empty() {
+                let p = NonNull::new(root_bytes.as_ptr().cast_mut().cast()).unwrap();
                 if mesh.is_some() {
-                    e.setMeshBytes_length_atIndex(p, root.len(), ARGUMENT_BUFFER);
+                    e.setMeshBytes_length_atIndex(p, root_bytes.len(), ARGUMENT_BUFFER);
                 } else {
-                    e.setVertexBytes_length_atIndex(p, root.len(), ARGUMENT_BUFFER);
+                    e.setVertexBytes_length_atIndex(p, root_bytes.len(), ARGUMENT_BUFFER);
                 }
             }
-            if mesh.is_some_and(|m| m.object) && !object.is_empty() {
-                e.setObjectBytes_length_atIndex(NonNull::new(object.as_ptr().cast_mut().cast()).unwrap(), object.len(), ARGUMENT_BUFFER);
+            if mesh.is_some_and(|m| m.object) {
+                let object_bytes = StaticSamplers::args_into(os, &object.0, root_scratch);
+                if !object_bytes.is_empty() {
+                    e.setObjectBytes_length_atIndex(
+                        NonNull::new(object_bytes.as_ptr().cast_mut().cast()).unwrap(),
+                        object_bytes.len(),
+                        ARGUMENT_BUFFER,
+                    );
+                }
             }
-            if !fragment.is_empty() {
-                let p = NonNull::new(fragment.as_ptr().cast_mut().cast()).unwrap();
-                e.setFragmentBytes_length_atIndex(p, fragment.len(), ARGUMENT_BUFFER);
+            let fragment_bytes = StaticSamplers::args_into(ps, &fragment.0, root_scratch);
+            if !fragment_bytes.is_empty() {
+                let p = NonNull::new(fragment_bytes.as_ptr().cast_mut().cast()).unwrap();
+                e.setFragmentBytes_length_atIndex(p, fragment_bytes.len(), ARGUMENT_BUFFER);
             }
         }
         for (t, stage) in [
@@ -5421,8 +5440,9 @@ impl Metal {
         let mut bound_pso: Option<usize> = None;
         let mut bound_heaps: [Option<usize>; 2] = [None, None];
         let mut last_heaps = None;
-        let mut used = UsedResources::default();
-        let mut res_batch: Vec<RawRes> = Vec::new();
+        let mut scratch = self.encoder_scratch.borrow_mut();
+        scratch.clear();
+        let EncoderScratch { used, res_batch, root_scratch } = &mut *scratch;
         for (idx, &(d, barrier_before)) in active.iter().enumerate() {
             let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
             let gated = if batch_gates {
@@ -5443,7 +5463,7 @@ impl Metal {
                             }
                         }
                         if !batch_records.is_empty() {
-                            self.encode_gates_into(&e, &batch_records, set_on_queue, (out, gates), None, &mut used)?;
+                            self.encode_gates_into(&e, &batch_records, set_on_queue, (out, gates), None, used)?;
                             bound_pso = None;
                         }
                     }
@@ -5465,7 +5485,7 @@ impl Metal {
                     (Some(record), Some(out)) => {
                         let at = gates * GATE_STRIDE;
                         gates += 1;
-                        self.encode_gate(&e, d.count, record, 3, 2, set_on_queue, pso_key as u32, (out, at), &mut used)?;
+                        self.encode_gate(&e, d.count, record, 3, 2, set_on_queue, pso_key as u32, (out, at), used)?;
                         bound_pso = None;
                         Some((&**out, at))
                     }
@@ -5488,7 +5508,7 @@ impl Metal {
                     self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
                 }
             }
-            self.bind_root_compute(&e, &d.root, &d.heaps, d.pipeline.1.as_ref(), &mut bound_heaps, &mut used);
+            self.bind_root_compute(&e, &d.root, &d.heaps, d.pipeline.1.as_ref(), &mut bound_heaps, used, root_scratch);
             res_batch.clear();
             let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
             for b in d.resources.iter().filter(|b| self.needs_use(b, set_on_queue)) {
@@ -5894,7 +5914,9 @@ impl Metal {
         );
         // What this encoder was last given: Metal keeps it across draws and pipeline changes.
         let mut sent = SentRender::default();
-        let mut res_batch: Vec<RawRes> = Vec::new();
+        let mut scratch = self.encoder_scratch.borrow_mut();
+        scratch.clear();
+        let EncoderScratch { used, res_batch, root_scratch } = &mut *scratch;
         for (k, d) in rp.draws.iter().enumerate() {
             // The stage that reads the draw's buffers before the pixel shader.
             let first = match (d.pipeline.mesh.is_some(), d.call) {
@@ -6031,7 +6053,7 @@ impl Metal {
             if set_if_changed(&mut sent.scissor, scissor) {
                 e.setScissorRect(scissor);
             }
-            self.bind_root_render(&e, d, &mut sent.bound_heaps, &mut sent.used);
+            self.bind_root_render(&e, d, &mut sent.bound_heaps, used, root_scratch);
             let producer = producer_stages(d.pipeline.mesh.as_ref());
             let draw_usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
             let draw_stages = producer | MTLRenderStages::Fragment;
@@ -6039,7 +6061,7 @@ impl Metal {
             for b in d.resources.iter().filter(|b| self.needs_use(b, set_on_queue)) {
                 let res = ProtocolObject::from_ref(&*b.buf);
                 let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
-                if sent.used.need(ptr, draw_usage.0, draw_stages.0).is_some() {
+                if used.need(ptr, draw_usage.0, draw_stages.0).is_some() {
                     res_batch.push(NonNull::from(res));
                 }
             }
@@ -6063,7 +6085,7 @@ impl Metal {
                     if self.needs_use(ab, set_on_queue) {
                         let res = ProtocolObject::from_ref(&*ab.buf);
                         let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
-                        if sent.used.need(ptr, MTLResourceUsage::Read.0, producer.0).is_some() {
+                        if used.need(ptr, MTLResourceUsage::Read.0, producer.0).is_some() {
                             self.count(|c| c.use_resource += 1);
                             e.useResource_usage_stages(res, MTLResourceUsage::Read, producer);
                         }
@@ -6094,14 +6116,19 @@ impl Metal {
             }
             for &(slot, b, title) in &d.vertex_buffers {
                 let off = title as usize - b.base as usize;
-                // SAFETY: the buffer is live and `off` is inside it.
-                unsafe {
-                    e.setVertexBuffer_offset_atIndex(Some(&b.buf), off, VERTEX_BUFFERS + slot)
-                };
+                let buf_ptr = Retained::as_ptr(&b.buf) as *const u8 as usize;
+                if slot >= sent.vertex_buffers.len()
+                    || set_if_changed(&mut sent.vertex_buffers[slot], (buf_ptr, off))
+                {
+                    // SAFETY: the buffer is live and `off` is inside it.
+                    unsafe {
+                        e.setVertexBuffer_offset_atIndex(Some(&b.buf), off, VERTEX_BUFFERS + slot)
+                    };
+                }
                 if self.needs_use(b, set_on_queue) {
                     let res = ProtocolObject::from_ref(&*b.buf);
                     let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
-                    if sent.used.need(ptr, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0).is_some() {
+                    if used.need(ptr, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0).is_some() {
                         self.count(|c| c.use_resource += 1);
                         e.useResource_usage_stages(
                             res,
@@ -6128,7 +6155,7 @@ impl Metal {
                 if self.needs_use(ab, set_on_queue) {
                     let res = ProtocolObject::from_ref(&*ab.buf);
                     let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
-                    if sent.used.need(ptr, MTLResourceUsage::Read.0, first.0).is_some() {
+                    if used.need(ptr, MTLResourceUsage::Read.0, first.0).is_some() {
                         self.count(|c| c.use_resource += 1);
                         e.useResource_usage_stages(
                             res,
@@ -6147,16 +6174,16 @@ impl Metal {
                 match (d.call, d.index_buffer) {
                     (DrawCall::Mesh { .. }, _) => unreachable!("mesh handled above"),
                     (DrawCall::Arrays { .. } | DrawCall::Rects | DrawCall::InstancedRect, _) => {
-                        set_index_type(&e, 0);
+                        set_index_type(&e, 0, &mut sent.index_type);
                         // SAFETY: as above.
                         unsafe { e.drawPrimitives_indirectBuffer_indirectBufferOffset(prim, args, at) };
                     }
                     (DrawCall::Indexed { wide, .. }, Some((b, title))) => {
-                        set_index_type(&e, if wide { 2 } else { 1 });
+                        set_index_type(&e, if wide { 2 } else { 1 }, &mut sent.index_type);
                         if self.needs_use(b, set_on_queue) {
                             let res = ProtocolObject::from_ref(&*b.buf);
                             let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
-                            if sent.used.need(ptr, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0).is_some() {
+                            if used.need(ptr, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0).is_some() {
                                 self.count(|c| c.use_resource += 1);
                                 e.useResource_usage_stages(
                                     res,
@@ -6202,7 +6229,7 @@ impl Metal {
                     if vertex_count == 0 { continue; }
                     dp[..4].copy_from_slice(&args);
                     ib = 0;
-                    set_draw_bytes(&e, &dp, ib);
+                    set_draw_bytes(&e, &dp, ib, &mut sent.index_type);
                     // SAFETY: arguments are plain counts.
                     unsafe {
                         e.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
@@ -6241,11 +6268,11 @@ impl Metal {
                         first_instance,
                     ];
                     ib = if wide { 2 } else { 1 };
-                    set_draw_bytes(&e, &dp, ib);
+                    set_draw_bytes(&e, &dp, ib, &mut sent.index_type);
                     if self.needs_use(b, set_on_queue) {
                         let res = ProtocolObject::from_ref(&*b.buf);
                         let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
-                        if sent.used.need(ptr, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0).is_some() {
+                        if used.need(ptr, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0).is_some() {
                             self.count(|c| c.use_resource += 1);
                             e.useResource_usage_stages(
                                 res,
@@ -6472,11 +6499,30 @@ fn heap_key(h: &Heaps<'_, Metal>) -> [usize; 2] {
 
 /// The state one render encoder was last given ([`set_if_changed`]); a new encoder starts empty.
 #[derive(Default)]
+pub(crate) struct EncoderScratch {
+    used: UsedResources,
+    res_batch: Vec<RawRes>,
+    root_scratch: Vec<u8>,
+}
+
+impl EncoderScratch {
+    fn clear(&mut self) {
+        self.used.clear();
+        self.res_batch.clear();
+        self.root_scratch.clear();
+    }
+}
+
+#[derive(Default)]
 struct UsedResources {
     seen: baremetal_core::fast_hash::HashMap<usize, (usize, usize)>,
 }
 
 impl UsedResources {
+    fn clear(&mut self) {
+        self.seen.clear();
+    }
+
     /// Returns `Some((usage, stages))` when `ptr` has not yet been marked with at least those
     /// `usage` and `stages` bits in this encoder, updating the recorded mask.
     #[inline]
@@ -6507,11 +6553,18 @@ struct SentRender {
     scissor: Option<MTLScissorRect>,
     /// Per heap slot: the buffer and the stages it went to (`bind_root_render`).
     bound_heaps: [Option<(usize, u8)>; 2],
-    /// Resources already marked resident in this encoder (`useResource`).
-    used: UsedResources,
+    /// Last index type sent at `UNIFORMS` (`set_index_type`).
+    index_type: Option<u16>,
+    /// Per vertex buffer slot: last `(buffer_ptr, offset)` sent (`VERTEX_BUFFERS + slot`).
+    vertex_buffers: [Option<(usize, usize)>; 16],
 }
 
-fn set_draw_bytes(e: &ProtocolObject<dyn MTLRenderCommandEncoder>, dp: &[u32; 5], index_type: u16) {
+fn set_draw_bytes(
+    e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    dp: &[u32; 5],
+    index_type: u16,
+    sent_index_type: &mut Option<u16>,
+) {
     // SAFETY: setVertexBytes copies the bytes before returning.
     unsafe {
         e.setVertexBytes_length_atIndex(
@@ -6520,11 +6573,18 @@ fn set_draw_bytes(e: &ProtocolObject<dyn MTLRenderCommandEncoder>, dp: &[u32; 5]
             DRAW_ARGUMENTS,
         );
     }
-    set_index_type(e, index_type);
+    set_index_type(e, index_type, sent_index_type);
 }
 
 /// The converter's index type word (0 = not indexed, else Metal's index type + 1).
-fn set_index_type(e: &ProtocolObject<dyn MTLRenderCommandEncoder>, index_type: u16) {
+fn set_index_type(
+    e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    index_type: u16,
+    sent: &mut Option<u16>,
+) {
+    if !set_if_changed(sent, index_type) {
+        return;
+    }
     // SAFETY: setVertexBytes copies the bytes before returning.
     unsafe {
         e.setVertexBytes_length_atIndex(
@@ -9799,5 +9859,19 @@ mod unaligned_typed_view_tests {
         assert_eq!(used.need(0x1000, read, fs), Some((rw, vs | fs)), "new stage upgrades stages");
         assert_eq!(used.need(0x1000, rw, vs | fs), None, "covered union is skipped");
         assert_eq!(used.need(0x2000, rw, 0), Some((rw, 0)), "distinct resource is tracked independently");
+        used.clear();
+        assert_eq!(used.need(0x1000, read, vs), Some((read, vs)), "clear resets per-encoder tracking");
+    }
+
+    #[test]
+    fn patch_static_sampler_args_reuses_scratch_and_extends_if_short() {
+        let mut scratch = Vec::new();
+        let addr = 0x1122_3344_5566_7788u64.to_le_bytes();
+        let patched = patch_static_sampler_args(4, addr, &[1, 2], &mut scratch);
+        assert_eq!(patched, &[1, 2, 0, 0, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
+        let cap = scratch.capacity();
+        let patched2 = patch_static_sampler_args(0, addr, &[9, 9, 9, 9, 9, 9, 9, 9], &mut scratch);
+        assert_eq!(patched2, &addr);
+        assert_eq!(scratch.capacity(), cap, "second patch reuses scratch without reallocation");
     }
 }
