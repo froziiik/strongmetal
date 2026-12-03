@@ -44,9 +44,10 @@ All switches below are applied at startup in `apps/baremetal/src/main.rs` when u
 ### Metal Pass & Resource Optimizations
 - **`BAREMETAL_MERGE_SAME_TARGETS=1`** (`baremetal-gpu/src/native/host.rs`): Merges adjacent render passes on the same texture levels through distinct view objects.
 - **`BAREMETAL_DEPTH_CLEAR_SKIP_UNUSED_PLANE=1`** (`baremetal-metal/src/gfx.rs`): Omits untouched depth or stencil planes during standalone clears.
+- **`BAREMETAL_METAL_RESIDENCY_SETS=heap`** (`baremetal-metal/src/metal.rs`): Uses per-heap `MTLResidencySet`s on command buffers instead of naming ~706k heap resources per world frame with `useResources`.
 - **`BAREMETAL_PRIVATE_TARGETS=256`** (`baremetal-metal/src/metal.rs`): Uses GPU-only `StorageModePrivate` (enabling lossless framebuffer compression) for colour render targets `>= 256` px wide.
 - **`BAREMETAL_TEXBUF_WINDOW=1`** (`baremetal-metal/src/metal.rs`): Shares Metal texture buffers across read-only typed buffer views within 256-element windows.
-- **`BAREMETAL_TEXTURE_DROP_TOP_MIP=1` & `BAREMETAL_TEXTURE_VOLUME_MIPS=1`** on ≤16 GiB hosts (`baremetal-gpu/src/native/textures.rs`, `volume_mips.rs`): Cuts texture bandwidth and memory pressure on 16 GiB Macs.
+- **`BAREMETAL_METAL_TEXTURE_BUDGET_MB=1024`**, **`BAREMETAL_TEXTURE_DROP_TOP_MIP=2`**, & **`BAREMETAL_TEXTURE_VOLUME_MIPS=1`** on ≤16 GiB hosts (`baremetal-gpu/src/native/textures.rs`, `volume_mips.rs`): Keeps Metal working set safely below 12.1 GiB on 16 GiB Macs so `heap` residency runs with 0 OOMs.
 
 ### CPU, Mirroring & Frame-Pacing Optimizations
 - **`BAREMETAL_PLAIN_READS=1`**: Reads small title-memory ranges directly from pool mappings instead of `mach_vm_read_overwrite` syscalls (~10x faster per read).
@@ -54,7 +55,7 @@ All switches below are applied at startup in `apps/baremetal/src/main.rs` when u
 - **`BAREMETAL_PACKET_PREP=1`** & **`BAREMETAL_FRAME_GENERATION_OVERLAP=1`**: Prepares command payloads off the `TITLE` lock and bounds live frame generations at two.
 - **`BAREMETAL_DSTORAGE_REUSE_FILE_INPUT=1`** & **`BAREMETAL_NATIVE_NO_APPNAP=1`**: Reuses DirectStorage decompression buffers and prevents macOS App Nap throttling.
 
-> Note: `BAREMETAL_METAL_RESIDENCY_SETS=heap` (pinned ~10.3 GiB in `heap_set_mb` on 16 GB), `BAREMETAL_GRAPHICS_BUDGET_MS=4` (put off world pipelines -> black screen), and experimental barrier/fence/clear/async-probe switches were removed from defaults after live testing.
+> Note: `BAREMETAL_GRAPHICS_BUDGET_MS=4` (put off world pipelines -> black screen) and experimental barrier/fence/clear/async-probe switches were removed from defaults after live testing.
 
 ## 4. Verification & Benchmarking Notes
 
