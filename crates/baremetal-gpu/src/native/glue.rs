@@ -3637,7 +3637,11 @@ fn make_host_pipe(
             t.shaders.put_off += 1;
             return Pipe::Refused(why::PUT_OFF_TRANSLATION);
         }
-        let made = (if rectangle { shader.native_rect() } else { shader.native() }).map(Arc::clone).map_err(str::to_owned);
+        let made = if rectangle {
+            shader.native_rect().map(Arc::clone).map_err(str::to_owned)
+        } else {
+            shader.native()
+        };
         let made = match made {
             Ok(_) if *stage == "pixel" && integer != 0 => {
                 if frame_left().is_zero() && !shader.targets_cached(integer) {
@@ -3660,7 +3664,7 @@ fn make_host_pipe(
         }
     }
     let find = |stage: &str| hosts.iter().find(|h| h.0 == stage).map(|h| &*h.1);
-    match graphics {
+    let pipe = match graphics {
         None => match find("compute") {
             Some(cs) => t.compute_pipe(cs, &name),
             None => Pipe::Refused(why::NO_COMPUTE),
@@ -3683,7 +3687,13 @@ fn make_host_pipe(
                 Pipe::Refused(why::NO_VERTEX)
             }
         },
+    };
+    if matches!(pipe, Pipe::Compute(_) | Pipe::Render(..)) {
+        for (_, shader) in &stages {
+            shader.release_native();
+        }
     }
+    pipe
 }
 
 /// The shader path's counters: pipelines made and cached, refusals by reason.

@@ -476,7 +476,10 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// came with GPU hangs as the opening cutscene starts (docs/native-host.md, "The opening
     /// cutscene's outfit"; "Interior lighting after the merge", cause 2).
     pub(super) covered_clear: bool,
+    /// Placed-view pairs whose memory is reused without eviction (`BAREMETAL_COVERED_CLEAR`).
     pub(super) covered_history: super::textures::CoveredHistory,
+    /// Immutable content-hashed textures shared across distinct addresses (with CoW on rewrite).
+    pub(super) content_pool: HashMap<(u8, baremetal_backend::resources::Format, usize, usize, usize, usize, u32, super::content_hash::Hash), std::rc::Weak<B::Texture>>,
     /// When `BAREMETAL_TRACE_MEMORY` last logged ([`Self::trace_memory`]).
     pub(super) memory_logged: Option<std::time::Instant>,
     /// `BAREMETAL_PLACED_AGAIN=1`: a description placed again over other bytes than its copy holds
@@ -616,6 +619,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             covered_queue: Default::default(),
             covered_clear: std::env::var("BAREMETAL_COVERED_CLEAR").as_deref() != Ok("0"),
             covered_history: Default::default(),
+            content_pool: HashMap::new(),
             memory_logged: None,
             reread_placed: std::env::var("BAREMETAL_PLACED_AGAIN").as_deref() == Ok("1"),
             stale: Default::default(),
