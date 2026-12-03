@@ -337,6 +337,8 @@ fn old_switch_names() {
 
 fn main() -> Result<()> {
     old_switch_names();
+    #[cfg(target_os = "macos")]
+    apply_perf_defaults();
     baremetal_core::logging::init("info");
     #[cfg(target_os = "macos")]
     open_files::raise();
@@ -616,6 +618,73 @@ mod build_git_tests {
     fn binary_carries_current_git_commit_env() {
         let commit = env!("BAREMETAL_GIT_COMMIT");
         assert!(!commit.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn shader_opt_default_mask_matches_expected_bits() {
+        let mask = 64 | 128 | 256 | 1024 | 2048 | 8192 | 16384 | 65536 | 131072;
+        assert_eq!(mask, 0x36dc0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_low_memory_mac() -> bool {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *const std::ffi::c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+    const LOW_MEMORY_THRESHOLD: u64 = 16 * 1024 * 1024 * 1024;
+    let (mut bytes, mut len) = (0u64, size_of::<u64>());
+    // SAFETY: `hw.memsize` writes a 64-bit byte count into `bytes`.
+    let rc = unsafe {
+        sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut bytes).cast(),
+            &raw mut len,
+            std::ptr::null(),
+            0,
+        )
+    };
+    rc == 0 && bytes > 0 && bytes <= LOW_MEMORY_THRESHOLD
+}
+
+/// Applies the `perf` branch's 30 FPS defaults for macOS when not explicitly overridden in the
+/// environment (setting any switch to `0` disables it). Called before any worker threads spawn.
+#[cfg(target_os = "macos")]
+fn apply_perf_defaults() {
+    const ALWAYS: &[(&str, &str)] = &[
+        ("BAREMETAL_NATIVE_F16", "1"),
+        ("BAREMETAL_SHADER_OPT", "0x36dc0"),
+        ("BAREMETAL_MSC_TARGET", "1"),
+        ("BAREMETAL_MERGE_SAME_TARGETS", "1"),
+        ("BAREMETAL_DEPTH_CLEAR_SKIP_UNUSED_PLANE", "1"),
+        ("BAREMETAL_PRIVATE_TARGETS", "256"),
+        ("BAREMETAL_TEXBUF_WINDOW", "1"),
+        ("BAREMETAL_PACKET_PREP", "1"),
+        ("BAREMETAL_FRAME_GENERATION_OVERLAP", "1"),
+        ("BAREMETAL_PREWARM_COMPUTE_REUSE", "1"),
+    ];
+    const LOW_MEM: &[(&str, &str)] = &[
+        ("BAREMETAL_TEXTURE_DROP_TOP_MIP", "1"),
+        ("BAREMETAL_TEXTURE_VOLUME_MIPS", "1"),
+    ];
+    let set_if_unset = |pairs: &[(&str, &str)]| {
+        for &(k, v) in pairs {
+            if std::env::var_os(k).is_none() {
+                // SAFETY: called at startup in `main` before any worker threads are spawned.
+                unsafe { std::env::set_var(k, v) };
+            }
+        }
+    };
+    set_if_unset(ALWAYS);
+    if is_low_memory_mac() {
+        set_if_unset(LOW_MEM);
     }
 }
 
