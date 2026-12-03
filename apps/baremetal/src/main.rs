@@ -664,16 +664,16 @@ fn apply_perf_defaults() {
         ("BAREMETAL_SHADER_OPT", "0x36dc0"),
         ("BAREMETAL_MSC_TARGET", "1"),
         ("BAREMETAL_PREWARM_COMPUTE_REUSE", "1"),
+        ("BAREMETAL_AMBIENT_SKY_ONCE", "1"),
+        ("BAREMETAL_ALPHA_LIGHT", "0"),
         // Metal pass & resource optimizations
         ("BAREMETAL_MERGE_SAME_TARGETS", "1"),
         ("BAREMETAL_DEPTH_CLEAR_SKIP_UNUSED_PLANE", "1"),
-        ("BAREMETAL_METAL_RESIDENCY_SETS", "heap"),
         ("BAREMETAL_PRIVATE_TARGETS", "256"),
         ("BAREMETAL_TEXBUF_WINDOW", "1"),
         // CPU, descriptor mirroring, and frame-pacing optimizations
         ("BAREMETAL_PLAIN_READS", "1"),
         ("BAREMETAL_MIRROR_CACHE_KEEP", "1"),
-        ("BAREMETAL_MIRROR_CACHE_LIMIT", "32768"),
         ("BAREMETAL_FAST_HASH", "1"),
         ("BAREMETAL_PACKET_PREP", "1"),
         ("BAREMETAL_FRAME_GENERATION_OVERLAP", "1"),
@@ -681,9 +681,14 @@ fn apply_perf_defaults() {
         ("BAREMETAL_NATIVE_NO_APPNAP", "1"),
     ];
     const LOW_MEM: &[(&str, &str)] = &[
-        ("BAREMETAL_METAL_TEXTURE_BUDGET_MB", "1024"),
+        ("BAREMETAL_METAL_RESIDENCY_SETS", "0"),
+        ("BAREMETAL_METAL_TEXTURE_BUDGET_MB", "512"),
         ("BAREMETAL_TEXTURE_DROP_TOP_MIP", "2"),
         ("BAREMETAL_TEXTURE_VOLUME_MIPS", "1"),
+        ("BAREMETAL_WINDOW_MAX", "854x480"),
+        ("BAREMETAL_PREWARM_WORKERS", "2"),
+        ("BAREMETAL_TEXTURE_SCAN_MBPS", "100"),
+        ("BAREMETAL_MIRROR_CACHE_LIMIT", "8192"),
     ];
     let set_if_unset = |pairs: &[(&str, &str)]| {
         for &(k, v) in pairs {
