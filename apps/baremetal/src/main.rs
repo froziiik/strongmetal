@@ -667,6 +667,7 @@ fn apply_perf_defaults() {
         // Metal pass & resource optimizations
         ("BAREMETAL_MERGE_SAME_TARGETS", "1"),
         ("BAREMETAL_DEPTH_CLEAR_SKIP_UNUSED_PLANE", "1"),
+        ("BAREMETAL_METAL_RESIDENCY_SETS", "heap"),
         ("BAREMETAL_PRIVATE_TARGETS", "256"),
         ("BAREMETAL_TEXBUF_WINDOW", "1"),
         // CPU, descriptor mirroring, and frame-pacing optimizations
@@ -680,7 +681,8 @@ fn apply_perf_defaults() {
         ("BAREMETAL_NATIVE_NO_APPNAP", "1"),
     ];
     const LOW_MEM: &[(&str, &str)] = &[
-        ("BAREMETAL_TEXTURE_DROP_TOP_MIP", "1"),
+        ("BAREMETAL_METAL_TEXTURE_BUDGET_MB", "1024"),
+        ("BAREMETAL_TEXTURE_DROP_TOP_MIP", "2"),
         ("BAREMETAL_TEXTURE_VOLUME_MIPS", "1"),
     ];
     let set_if_unset = |pairs: &[(&str, &str)]| {
