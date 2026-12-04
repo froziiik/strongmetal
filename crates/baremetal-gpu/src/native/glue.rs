@@ -931,8 +931,28 @@ pub(crate) fn fence_signal(fence: This, value: u64) -> bool {
 }
 
 /// Syncs fence `fence`'s completed value from the host, queues pumped first.
+///
+/// Spin-loops calling `ID3D12Fence::GetCompletedValue` can fire hundreds of thousands of times per
+/// stalled frame; rate-limiting the `TITLE` lock + `pump()` to 250 us keeps latency sub-millisecond
+/// while preventing spin-waiters from starving submissions and burning millions of fence reads.
 pub(crate) fn fence_poll(fence: This) {
     frame_time::count(Metric::FencePolls, 1);
+    #[cfg(not(test))]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+        static LAST_POLL_US: AtomicU64 = AtomicU64::new(0);
+        const MIN_POLL_GAP_US: u64 = 250;
+        let now_us = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64;
+        let prev = LAST_POLL_US.load(Ordering::Relaxed);
+        if now_us.saturating_sub(prev) < MIN_POLL_GAP_US
+            || LAST_POLL_US
+                .compare_exchange(prev, now_us, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+    }
     let initial = crate::fence::initial(fence);
     with_title_kind(Metric::HoldFence, |t| {
         t.pump();

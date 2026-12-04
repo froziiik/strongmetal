@@ -678,6 +678,8 @@ fn apply_perf_defaults() {
         ("BAREMETAL_TEXTURE_HELPERS", "1"),
         ("BAREMETAL_PACKET_PREP", "1"),
         ("BAREMETAL_FRAME_GENERATION_OVERLAP", "1"),
+        ("BAREMETAL_TIMER_COMPLETION_WAKE", "1"),
+        ("BAREMETAL_TIMER_COALESCE_PUMP", "1"),
         ("BAREMETAL_DSTORAGE_REUSE_FILE_INPUT", "1"),
         ("BAREMETAL_NATIVE_NO_APPNAP", "1"),
         ("BAREMETAL_TITLE_QOS", "all"),
