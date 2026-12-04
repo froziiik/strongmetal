@@ -74,6 +74,7 @@ enum BackdropStyle: String, Codable, CaseIterable, Identifiable {
 struct SettingsData: Codable {
     var gameFolder: String?
     var repository: String?
+    var remote = "origin"
     var worktreeRoot: String?
     var selectedBuild: String?
     var console: ConsoleModel = .automatic
@@ -122,6 +123,7 @@ struct SettingsData: Codable {
         let d = SettingsData()
         gameFolder = try c.decodeIfPresent(String.self, forKey: .gameFolder)
         repository = try c.decodeIfPresent(String.self, forKey: .repository)
+        remote = try c.decodeIfPresent(String.self, forKey: .remote) ?? d.remote
         worktreeRoot = try c.decodeIfPresent(String.self, forKey: .worktreeRoot)
         selectedBuild = try c.decodeIfPresent(String.self, forKey: .selectedBuild)
         console = try c.decodeIfPresent(ConsoleModel.self, forKey: .console) ?? d.console

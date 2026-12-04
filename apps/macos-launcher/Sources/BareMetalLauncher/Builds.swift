@@ -51,6 +51,12 @@ struct BuildInfo: Identifiable, Hashable {
     }
 }
 
+struct GitRemote: Identifiable, Hashable {
+    var id: String { name }
+    var name: String
+    var url: String
+}
+
 struct RemoteBranch: Identifiable, Hashable {
     var id: String { name }
     var name: String
@@ -94,6 +100,7 @@ enum BuildSource: Hashable {
 @MainActor @Observable
 final class BuildStore {
     var builds: [BuildInfo] = []
+    var remotes: [GitRemote] = []
     var branches: [RemoteBranch] = []
     var pullRequests: [PullRequest] = []
     private var pendingLoads = 0
@@ -166,10 +173,45 @@ final class BuildStore {
             liftStoreSupported: liftAll.contains("--store <root> --link <path>"))
     }
 
-    func loadBranches(repository: URL) async {
+    func loadRemotes(repository: URL) async {
+        let result = await Shell.git(["remote", "-v"], in: repository)
+        guard result.status == 0 else {
+            remotes = []
+            return
+        }
+        var seen = Set<String>()
+        var list: [GitRemote] = []
+        for line in result.output.split(separator: "\n") {
+            let parts = line.split(whereSeparator: \.isWhitespace).map(String.init)
+            guard parts.count >= 2, parts.last == "(fetch)" || parts.count == 2 else { continue }
+            if seen.insert(parts[0]).inserted {
+                list.append(GitRemote(name: parts[0], url: parts[1]))
+            }
+        }
+        remotes = list
+    }
+
+    func addRemote(name: String, url: String, repository: URL) async -> String? {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty, !cleanURL.isEmpty else {
+            return "Enter both a remote name and a git URL."
+        }
+        let exists = remotes.contains { $0.name == cleanName }
+        let args = exists ? ["remote", "set-url", cleanName, cleanURL] : ["remote", "add", cleanName, cleanURL]
+        let result = await Shell.git(args, in: repository)
+        guard result.status == 0 else {
+            return result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        await loadRemotes(repository: repository)
+        return nil
+    }
+
+    func loadBranches(repository: URL, remote: String = "origin") async {
         pendingLoads += 1
         defer { pendingLoads -= 1 }
-        let fetch = await Shell.git(Shell.fetchArguments(["--prune", "origin"]),
+        let remoteName = remote.isEmpty ? "origin" : remote
+        let fetch = await Shell.git(Shell.fetchArguments(["--prune", remoteName]),
                                     in: repository, environment: Shell.fetchEnvironment())
         if fetch.status == 0 {
             message = nil
@@ -180,21 +222,23 @@ final class BuildStore {
             let errors = fetch.output.split(separator: "\n").filter { $0.hasPrefix("error") || $0.hasPrefix("fatal") }
             message = "git fetch: " + (errors.last.map(String.init) ?? "failed (exit \(fetch.status))")
         }
+        let prefix = "\(remoteName)/"
         let refs = await Shell.git(["for-each-ref", "--sort=-committerdate",
-                                    "--format=%(refname:short)%09%(committerdate:short)%09%(subject)", "refs/remotes/origin"],
+                                    "--format=%(refname:short)%09%(committerdate:short)%09%(subject)", "refs/remotes/\(remoteName)"],
                                    in: repository)
         branches = refs.output.split(separator: "\n").compactMap { line in
             let parts = line.split(separator: "\t", maxSplits: 2).map(String.init)
-            // Pull request heads fetched into origin/pull/* are listed under Pull request instead.
-            guard parts.count == 3, parts[0] != "origin/HEAD", parts[0] != "origin", !parts[0].hasPrefix("origin/pull/") else { return nil }
-            return RemoteBranch(name: String(parts[0].dropFirst("origin/".count)), date: parts[1], subject: parts[2])
+            // Pull request heads fetched into <remote>/pull/* are listed under Pull request instead.
+            guard parts.count == 3, parts[0] != "\(remoteName)/HEAD", parts[0] != remoteName, !parts[0].hasPrefix("\(remoteName)/pull/") else { return nil }
+            let branchName = parts[0].hasPrefix(prefix) ? String(parts[0].dropFirst(prefix.count)) : parts[0]
+            return RemoteBranch(name: branchName, date: parts[1], subject: parts[2])
         }
     }
 
-    func loadPullRequests(repository: URL) async {
+    func loadPullRequests(repository: URL, remote: String = "origin") async {
         pendingLoads += 1
         defer { pendingLoads -= 1 }
-        let slug = await Self.githubSlug(repository) ?? "BareMetalVI/BareMetalVI"
+        let slug = await Self.githubSlug(repository, remote: remote) ?? "BareMetalVI/BareMetalVI"
         let result = await Shell.run("/bin/bash", ["-c", "exec gh pr list -R \"$1\" --state open --limit 100 --json number,title,headRefName,author,isDraft,updatedAt", "bash", slug])
         guard result.status == 0, let data = result.output.data(using: .utf8),
               let list = try? JSONDecoder().decode([PullRequest].self, from: data) else {
@@ -206,8 +250,9 @@ final class BuildStore {
         pullRequests = list
     }
 
-    nonisolated static func githubSlug(_ repository: URL) async -> String? {
-        let url = await Shell.git(["remote", "get-url", "origin"], in: repository).output.trimmingCharacters(in: .whitespacesAndNewlines)
+    nonisolated static func githubSlug(_ repository: URL, remote: String = "origin") async -> String? {
+        let remoteName = remote.isEmpty ? "origin" : remote
+        let url = await Shell.git(["remote", "get-url", remoteName], in: repository).output.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let range = url.range(of: "github.com[:/]", options: .regularExpression) else { return nil }
         var slug = String(url[range.upperBound...])
         if slug.hasSuffix(".git") { slug.removeLast(4) }
@@ -223,7 +268,7 @@ final class BuildStore {
     }
 
     /// Fetches the source, creates or moves its worktree, lifts the title, then builds the arm64 host.
-    func build(_ source: BuildSource, repository: URL, worktreeRoot: URL,
+    func build(_ source: BuildSource, repository: URL, remote: String = "origin", worktreeRoot: URL,
                gameFolder: URL?, jobs: Int, done: @escaping @MainActor () -> Void) {
         guard job == nil else { return }
         job = "Building \(source.title)"
@@ -232,7 +277,7 @@ final class BuildStore {
         cancelled = false
         compiled = 0
         Task {
-            let ok = await runJob(source, repository: repository, worktreeRoot: worktreeRoot,
+            let ok = await runJob(source, repository: repository, remote: remote, worktreeRoot: worktreeRoot,
                                   gameFolder: gameFolder, jobs: max(1, jobs))
             jobFailed = !ok
             jobStep = ok ? "Finished" : (cancelled ? "Cancelled" : "Failed: see the log")
@@ -250,8 +295,9 @@ final class BuildStore {
 
     private func note(_ line: String) { jobLog.append(line); if jobLog.count > 4000 { jobLog.removeFirst(500) } }
 
-    private func runJob(_ source: BuildSource, repository: URL, worktreeRoot: URL,
+    private func runJob(_ source: BuildSource, repository: URL, remote: String, worktreeRoot: URL,
                         gameFolder: URL?, jobs: Int) async -> Bool {
+        let remoteName = remote.isEmpty ? "origin" : remote
         var worktree: URL
         switch source {
         case .worktree(let url):
@@ -260,13 +306,14 @@ final class BuildStore {
             jobStep = "Fetching"
             let ref: String
             if case .pullRequest(let number) = source {
-                ref = "refs/launcher/pr-\(number)"
-                guard await fetch(["origin", "+pull/\(number)/head:\(ref)"], in: repository) else { return false }
+                ref = "refs/launcher/\(remoteName)-pr-\(number)"
+                guard await fetch([remoteName, "+pull/\(number)/head:\(ref)"], in: repository) else { return false }
             } else if case .branch(let name) = source {
-                ref = "origin/\(name)"
-                guard await fetch(["origin", "+refs/heads/\(name):refs/remotes/origin/\(name)"], in: repository) else { return false }
+                ref = "\(remoteName)/\(name)"
+                guard await fetch([remoteName, "+refs/heads/\(name):refs/remotes/\(remoteName)/\(name)"], in: repository) else { return false }
             } else { return false }
-            worktree = worktreeRoot.appendingPathComponent(source.slug, isDirectory: true)
+            let slug = remoteName == "origin" ? source.slug : "\(remoteName)-\(source.slug)"
+            worktree = worktreeRoot.appendingPathComponent(slug, isDirectory: true)
             jobStep = "Preparing the worktree"
             if FileManager.default.fileExists(atPath: worktree.path) {
                 let status = await Shell.git(["status", "--porcelain", "--untracked-files=no"], in: worktree)

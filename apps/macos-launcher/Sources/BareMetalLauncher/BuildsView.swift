@@ -6,6 +6,10 @@ struct BuildsView: View {
     @State private var selection: String?
     @State private var query = ""
     @State private var showAllWorktrees = false
+    @State private var addingRemote = false
+    @State private var newRemoteName = ""
+    @State private var newRemoteURL = ""
+    @State private var remoteError: String?
 
     enum SourceKind: String, CaseIterable, Identifiable {
         case branch = "Branch", pullRequest = "Pull request", worktree = "Local worktree"
@@ -31,6 +35,56 @@ struct BuildsView: View {
                         .disabled(!model.canChangeRepository)
                         if let message = model.repositoryMessage {
                             Text(message).font(.caption).foregroundStyle(.orange)
+                        }
+                        if !store.remotes.isEmpty || addingRemote {
+                            Hairline()
+                            HStack(spacing: 10) {
+                                Label("Remote repo", systemImage: "network")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                Picker("Remote repo", selection: $settings.data.remote) {
+                                    ForEach(store.remotes) { remote in
+                                        Text("\(remote.name) — \(remote.url)").tag(remote.name)
+                                    }
+                                }
+                                .labelsHidden()
+                                .disabled(!model.canChangeRepository)
+                                Button(addingRemote ? "Cancel" : "Add…") {
+                                    addingRemote.toggle()
+                                    remoteError = nil
+                                }
+                                .disabled(!model.canChangeRepository)
+                            }
+                            if addingRemote {
+                                HStack(spacing: 8) {
+                                    TextField("Name (e.g. fork)", text: $newRemoteName)
+                                        .textFieldStyle(.roundedBorder)
+                                        .frame(width: 130)
+                                    TextField("https://github.com/user/repo.git", text: $newRemoteURL)
+                                        .textFieldStyle(.roundedBorder)
+                                    Button("Save") {
+                                        Task {
+                                            guard let repo = settings.usableRepository else { return }
+                                            if let err = await store.addRemote(name: newRemoteName, url: newRemoteURL, repository: repo) {
+                                                remoteError = err
+                                            } else {
+                                                settings.data.remote = newRemoteName.trimmingCharacters(in: .whitespacesAndNewlines)
+                                                newRemoteName = ""
+                                                newRemoteURL = ""
+                                                remoteError = nil
+                                                addingRemote = false
+                                                await reload(force: true)
+                                            }
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(newRemoteName.trimmingCharacters(in: .whitespaces).isEmpty
+                                              || newRemoteURL.trimmingCharacters(in: .whitespaces).isEmpty)
+                                }
+                                if let remoteError {
+                                    Text(remoteError).font(.caption).foregroundStyle(.orange)
+                                }
+                            }
                         }
                     }
                     Hairline()
@@ -110,17 +164,26 @@ struct BuildsView: View {
         }
         .task(id: model.settings.repository) {
             selection = nil
+            if let repo = model.settings.usableRepository {
+                await model.builds.loadRemotes(repository: repo)
+                if !model.builds.remotes.isEmpty,
+                   !model.builds.remotes.contains(where: { $0.name == model.settings.data.remote }) {
+                    model.settings.data.remote = model.builds.remotes[0].name
+                }
+            }
             await reload()
         }
         .onChange(of: sourceKind) { selection = nil; Task { await reload() } }
+        .onChange(of: model.settings.data.remote) { selection = nil; Task { await reload(force: true) } }
     }
 
     private func reload(force: Bool = false) async {
         guard let repository = model.settings.usableRepository else { return }
+        let remote = model.settings.data.remote
         switch sourceKind {
         case .branch:
-            if force || model.builds.branches.isEmpty { await model.builds.loadBranches(repository: repository) }
-        case .pullRequest: await model.builds.loadPullRequests(repository: repository)
+            if force || model.builds.branches.isEmpty { await model.builds.loadBranches(repository: repository, remote: remote) }
+        case .pullRequest: await model.builds.loadPullRequests(repository: repository, remote: remote)
         case .worktree: await model.refreshBuilds()
         }
     }
@@ -141,6 +204,7 @@ struct BuildsView: View {
         model.builds.build(
             source,
             repository: repository,
+            remote: settings.data.remote,
             worktreeRoot: settings.worktreeRoot,
             gameFolder: settings.gameFolder,
             jobs: settings.data.buildJobs
