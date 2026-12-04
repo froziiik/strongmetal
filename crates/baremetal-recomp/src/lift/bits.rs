@@ -328,9 +328,12 @@ impl L<'_> {
             M::Rdtsc => self.emit("{ u64 v = rt_rdtsc(); r0 = (u32)v; r2 = v >> 32; }"),
             M::Vstmxcsr | M::Stmxcsr => {
                 let a = self.addr(i)?;
-                self.emit(&format!("st32({a}, 0x1f80);"));
+                self.emit(&format!("st32({a}, rt_stmxcsr());"));
             }
-            M::Vldmxcsr | M::Ldmxcsr => {}
+            M::Vldmxcsr | M::Ldmxcsr => {
+                let a = self.addr(i)?;
+                self.emit(&format!("rt_ldmxcsr(ld32({a}));"));
+            }
             M::Div | M::Idiv if Self::bits0(i)? <= 16 => {
                 let bits = Self::bits0(i)?;
                 let ip = i.ip();

@@ -7,6 +7,7 @@
 #include <time.h>
 #include <signal.h>
 #include <dlfcn.h>
+#include <sys/sysctl.h>
 #include <sys/ucontext.h>
 
 #ifndef RT_MULTI
@@ -18,7 +19,6 @@ static __thread u8 *tl_gs, *tl_lo, *tl_hi;
 /* FPCR.AH while lifted code runs (-DRT_FPCR_AH, rt.h): set on every entry from the host, cleared for host code
  * the lifted code calls (imports, the fallback, the fault hook), so the host keeps its usual float behaviour. */
 #ifdef RT_FPCR_AH
-#include <sys/sysctl.h>
 static void fpcr_ah_check(void) {
   static int ok;
   if (__atomic_load_n(&ok, __ATOMIC_RELAXED)) return;
@@ -65,6 +65,35 @@ void rt_trap(const char *why) {
   if (getenv("BAREMETAL_TRAP_TLS") && tl_gs) { u64 *arr = *(u64 **)(tl_gs + 0x58); fprintf(stderr, "rt_trap: gs=%p tls_array=%p [0]=%llx [1]=%llx epoch0=%d\n", (void*)tl_gs, (void*)arr, arr ? (unsigned long long)arr[0] : 0, arr ? (unsigned long long)arr[1] : 0, arr && arr[0] ? *(int*)(arr[0] + 4) : 0); }
   abort();
 }
+
+/* ---- MXCSR ----
+ * The title sets flush-to-zero with `ldmxcsr` on its threads. x86 FTZ flushes denormal results only, DAZ treats
+ * denormal inputs as zero; arm64's FZ flushes both unless FPCR.AH (FEAT_AFP, alternate handling, made for x86
+ * emulation) is set, which makes FZ flush outputs only and FIZ flush inputs. The rounding control maps to RMode
+ * (x86 RC 0 nearest, 1 down, 2 up, 3 zero; ARM RMode 0 nearest, 1 up, 2 down, 3 zero). */
+static __thread u32 rt_mxcsr = 0x1f80;
+void rt_ldmxcsr(u32 v) {
+  rt_mxcsr = v;
+  static int afp = -1;
+  if (afp < 0) { int x = 0; size_t n = sizeof x; afp = sysctlbyname("hw.optional.arm.FEAT_AFP", &x, &n, 0, 0) == 0 && x; }
+  u64 fpcr;
+  __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+  fpcr &= ~((1ull << 24) | (3ull << 22) | 7ull);
+  if (v & 0x8000) fpcr |= 1ull << 24;           /* FTZ -> FZ */
+  if (afp) {
+    if (v & 0x0040) fpcr |= 1ull;               /* DAZ -> FIZ */
+    if (v & 0x8040) fpcr |= 2ull;               /* AH: FZ for outputs only */
+  } else if (v & 0x0040) {
+    fpcr |= 1ull << 24;                         /* no FEAT_AFP: FZ flushes inputs and outputs */
+  }
+#ifdef RT_FPCR_AH
+  fpcr |= RT_FPCR_AH_BIT;
+#endif
+  static const u64 rmode[4] = {0, 2, 1, 3};
+  fpcr |= rmode[(v >> 13) & 3] << 22;
+  __asm__ volatile("msr fpcr, %0" :: "r"(fpcr));
+}
+u32 rt_stmxcsr(void) { return rt_mxcsr; }
 
 /* ---- dispatch: one table per lifted image ----
  * A process can hold several images (the exe and the DLLs it ships), each a lifted unit of its own (a dylib that

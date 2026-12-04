@@ -835,6 +835,8 @@ impl L<'_> {
             M::Pause => self.emit("__asm__ volatile(\"yield\" ::: \"memory\");"),
             M::Mfence | M::Sfence | M::Lfence => self.emit("__atomic_thread_fence(__ATOMIC_SEQ_CST);"),
             M::Int3 | M::Ud2 => self.emit("rt_trap(\"int3/ud2\");"),
+            // `int 0x29` is `__fastfail`: it never returns.
+            M::Int if i.immediate8() == 0x29 => self.emit("rt_trap(\"fastfail\");"),
             M::Mov => {
                 let bits = Self::bits0(i)?;
                 let v = self.rd(i, 1, bits)?;
@@ -1173,7 +1175,7 @@ pub fn lift_function(ctx: &Ctx, f: &FuncIn) -> Result<String, String> {
             };
             let (o, errs) = lift_core(ctx, &pruned, false);
             match errs.into_iter().next() {
-                Some(_) => Err(e),
+                Some(e2) => Err(format!("{e} / after dropping unreachable data: {e2}")),
                 None => Ok(crate::write_spill::narrow(&o, crate::write_spill())),
             }
         }

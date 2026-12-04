@@ -44,6 +44,8 @@ typedef void (*RtFn)(Cpu *);
 void rt_dispatch(Cpu *c, u64 target);
 void rt_unresolved(Cpu *c, u64 target);
 void rt_trap(const char *why);
+void rt_ldmxcsr(u32 v);
+u32 rt_stmxcsr(void);
 typedef void (*RtFallback)(Cpu *c, u64 target);
 void rt_set_fallback(RtFallback f);
 u64 rt_unresolved_count(void); /* distinct unresolved targets seen so far */
