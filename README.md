@@ -1,151 +1,114 @@
-<h1 align="center">BareMetalVI</h1>
+<h1 align="center">StrongMetal</h1>
 
 <p align="center">
-A console title running <b>natively</b> on Apple Silicon.<br>
-No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our process, and its graphics go straight to Metal.
+A performance-focused fork of <b>BareMetalVI</b> — running a console title <b>natively</b> on Apple Silicon.<br>
+No Wine, no CrossOver, no Game Porting Toolkit. Lifted arm64 code in-process, graphics straight to Metal.
 </p>
 
 <p align="center">
 <img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
 <img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-blue">
-<img alt="Overall progress about 65 percent" src="https://img.shields.io/badge/progress-~65%25-orange">
-<a href="https://discord.gg/GfhqdQ37Gu"><img alt="Join the Discord" src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white"></a>
+<img alt="16 GB Mac Tuned" src="https://img.shields.io/badge/16%20GB%20Mac-tuned-2ea44f">
+<img alt="License GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-informational">
 </p>
 
 > [!IMPORTANT]
 > No files from the title are stored here, ever. Everyone runs against their own legally obtained copy.
 
-## Where we are
+## About this fork
 
-The title boots, plays its opening movie, shows its start screen and every setup screen with sound and controller input, loads the story and reaches the open world: you can walk and drive, and long runs in the world work on Macs with plenty of memory. Outdoors looks close to right; indoors is still dark. It is not playable yet: the world runs far below playable speed, with picture faults, some crashes, no mouse, and 16 GB Macs run out of memory.
+**StrongMetal** is a fork of [BareMetalVI](https://github.com/BareMetalVI/BareMetalVI) (`fork` branch) focused on **Apple Silicon performance, 16 GB unified-memory stability, correctness backports, and macOS Launcher quality-of-life improvements**.
 
-Measured numbers (frame rate, crash rate, refused shaders, load time) are in [docs/status.md](docs/status.md), written by `tools/macos/bench.sh`. The progress table below is our own estimate, not a measurement. Work is planned by milestone in [docs/ROADMAP.md](docs/ROADMAP.md).
+While the project is rebranded as **StrongMetal**, the underlying Rust crates (`baremetal*`), binary (`baremetal`), and environment switches (`BAREMETAL_*`) keep their upstream names so patches and docs remain compatible with upstream.
 
-Credit: the lead for the probe tracer and the structure builder came from bulbulogludemir's [VIctory-Metal](https://github.com/bulbulogludemir/VIctory-Metal) fork, with his permission: many thanks to him.
+### What StrongMetal adds over upstream
 
-### Progress
+#### Performance & 16 GB Mac tuning
+- **Out-of-the-box performance defaults** (`apps/baremetal/src/main.rs`): enables native `f16`, warm-cache shader optimization (`BAREMETAL_SHADER_OPT=0x36dc0`), Metal Shader Converter targeting, render pass merging, unused depth-plane clear skipping, private render targets, `BAREMETAL_PLAIN_READS`, `BAREMETAL_FAST_HASH`, packet prep, frame-generation overlap, DirectStorage file-input reuse, AppNap opt-out, and title thread QoS.
+- **Dedicated `<= 16 GiB` low-memory profile**: disables `MTLResidencySet` on 16 GB Macs (`BAREMETAL_METAL_RESIDENCY_SETS=0`) to prevent macOS `IOGPUGroupMemory` kernel panics, caps the Metal texture budget at 512 MiB with top-2 mip dropping and reduced volume mips, defaults to `1280x720` at `0.5x` render scale (`854x480` max window), uses disk-only prewarm, releases linked DXIL after compilation, and avoids keeping already-persisted raw GFX10 shader containers in RAM.
+- **Lower CPU & Metal encoding overhead**:
+  - Switched `PoolTable` to `RwLock` and added multi-chunk `read_plain` across non-contiguous pool runs to dramatically reduce `mach_vm_read_overwrite` kernel calls.
+  - Deduplicated per-encoder `useResource` calls (seeded from heap encoding) and eliminated per-draw Metal encoding allocations.
+  - Moved Metal PSO compilation off the `TITLE` lock (`defer_render_compile`) across mesh, graphics, and compute pipelines to prevent multi-second CPU stalls.
+  - Packed inline CBVs and shape-interned placed view descriptor records down to 12 bytes.
+  - Amortized texture budget eviction bursts (`MAX_EVICT_PER_CHECK = 64`) to avoid long submission hiccups.
+- **Audio smoothness**: increased CoreAudio / Spatial Audio cushions, promoted audio clock QoS, and moved logging off the audio callback.
 
-The percentages are our own estimates, not measurements. We update them when something lands. Last update: 2 December 2026.
+#### Correctness & stability fixes
+- **HLE, recompiler & shader fixes** (including ports from `shitisix/native-victory-macos`):
+  - HLE synchronization fixes and FLS exit callbacks via drop guard before TLS teardown.
+  - Recompiler `MXCSR` and `__fastfail` fixes.
+  - `Bc2Srgb` texture format support, shader flush-to-zero (`ftz`) fixes, and float special-value fixes (legacy `mul`/`fma` on denormals, `f32` `abs`/`neg` on sNaN).
+  - Pixel shader root-view pairs written after a memory vertex stage.
+- **Window & input fixes**: avoids capturing the cursor before the title presents or while shaders are compiling, and swallows `F12` when cursor capture is not allowed.
 
-**Best frame rate so far: about 11 fps** (about 90 ms a frame) in the opening scenes, on the native arm64 build, Series X profile, Apple M5 Pro, with the CPU switches from #681 and #824. One measured session, not yet a benchmark row in [docs/status.md](docs/status.md).
+#### macOS Launcher enhancements
+- **Save management**: standalone named save picker, SARC slot importer, separate save routing, and direct save loading from the home toolbar.
+- **Quick configuration**: preset dropdown, pinned quick switches, and bundled default app icon.
 
-| Area | Progress | | What is left |
-| --- | --- | --- | --- |
-| Boot, movies, menus, setup screens | `██████████` | 100% | Nothing known |
-| System calls (Windows and console APIs) | `█████████░` | 90% | A few gaps: handle duplication, thread exit, module paths |
-| Input (keyboard, mouse and controllers) | `████████░░` | 85% | Controller prompts remain (#611); keyboard taps can get lost at very low frame rates |
-| Audio | `████████░░` | 80% | Reverb and convolution effects are silent (#26) |
-| Shader translation | `██████████` | 99% | A few hundred shaders still refused, most of them "a descriptor read only as data" (#11). Translating does not prove a shader is correct |
-| Loading into the world | `███████░░░` | 70% | Minutes to the first world frame (#19); pipeline builds can starve the frame (#605) |
-| Picture correctness in the world | `██████░░░░` | 65% | Exploded geometry (#533), objects black in some runs (#230), missing bodies and hair (#308), some draws dropped (#13) |
-| Lighting | `██████░░░░` | 60% | Indoors is dark: direct light is partly dropped by refused shaders (#11), and bounced light needs the structure builder, which crashes during loading (#54, #227) |
-| Stability in the world | `██████░░░░` | 60% | Long runs in the world work on larger Macs, but crashes remain (#366, #227, #9) and 16 GB Macs run short of GPU memory (#8); memory pressure there was cut in #768 |
-| Frame rate in the world | `██░░░░░░░░` | 20% | Best so far about 11 fps on arm64 with the CPU switches in #681 and #824 (goal: 15). The title lock is no longer the only limit: GPU time is now about level with it. Most GPU time goes to conservative compute buffer barriers (#526, #329); keeping only the real overlaps cut GPU time from about 111 ms to 47 ms in test runs. MetalFX can now replace FidelityFX's upscaler (`BAREMETAL_UPSCALER=9`, #799, #806) |
-| Native arm64 (lifted title) | `██████░░░░` | 65% | The only way to run on a Mac: Rosetta support was removed (#196). Runs the prologue and the world, and was clearly faster than the old Rosetta host in our A/B runs (#681). Needs the title lifted with `tools/macos/lift-all.sh` first (`run-native.sh` does it on the first run); crashes and memory limits are still being hunted down (#196) |
-| **Overall, toward a playable first hour** | `███████░░░` | **~65%** | |
+## Current status
 
-### What works
+StrongMetal inherits upstream BareMetalVI's bring-up state:
+- **Works**: boots natively on arm64 (no Rosetta), plays opening movies, menus, setup screens, CoreAudio sound, keyboard + Xbox / DualShock 4 / DualSense input, and loads into the open world (roads, buildings, foliage, shadows, vehicles, HUD, minimap).
+- **Still in progress**: in-world frame rate (especially on 16 GB Macs where `MTLResidencySet` must stay off), remaining picture faults and refused shaders, indoor lighting / BVH structure builder stability, and occasional GPU memory spikes in heavy world scenes.
 
-- The title's x86-64 code is lifted ahead of time to arm64 and runs in our own process. There is no Windows layer and no Rosetta underneath.
-- About 1,000 Windows and console system calls are reimplemented in Rust for macOS.
-- The console's Direct3D 12 command stream is executed on Metal by our own GPU host.
-- The console's shaders are translated to DXIL and then to Metal by Apple's Metal Shader Converter.
-- Keyboard, Xbox, DualShock 4 and DualSense controllers. Sound through Core Audio.
-- The open world outdoors: roads, buildings, foliage, shadows, vehicles, the HUD and the minimap.
-- The console profile (Series S or X) is picked from the Mac's memory and GPU cores (#764, #769, #772).
-- The lifted arm64 build is the only way to run on a Mac (Rosetta support was removed, #196). It runs the prologue and the world and was clearly faster than the old Rosetta host in our A/B runs (#681).
-
-### What is broken
-
-The full list is the [issue tracker](../../issues), ranked P0 to P2 and planned in [docs/ROADMAP.md](docs/ROADMAP.md). The top of it:
-
-1. **Picture faults:** exploded geometry, huge flat polygons and stray triangles (#533, #534, #535); character hair and missing bodies (#308); objects textured in one run and black in the next (#230).
-2. **Frame rate** in the world (#23).
-3. **Indoor light:** direct light is partly dropped because its shaders are still refused (#11); bounced light needs the ray-tracing structure builder, which crashes during loading when on (#54, #227).
-4. **Crashes, freezes and GPU time-outs** in the world (#366, #227, #9, #529, #530).
-5. **Dropped work:** some world draws have no pipeline (#13).
-6. **Slow loading:** minutes to the first world frame (#19).
-7. **16 GB Macs** run out of GPU memory in the world (#8).
-8. **Input prompts:** the on-screen controls still show controller buttons (#611).
+See [docs/status.md](docs/status.md) and [docs/ROADMAP.md](docs/ROADMAP.md) for detailed tracking.
 
 ## How it is built
 
-| Layer | What we do | Code |
+| Layer | What it does | Code |
 | --- | --- | --- |
-| Title code (x86-64) | Lifted ahead of time to arm64, then loaded and run in our own process | `crates/baremetal-recomp`, `crates/baremetal-rt`, `crates/baremetal-loader` |
-| System calls | Reimplemented in Rust for macOS | `crates/baremetal-hle` |
+| Title code (x86-64) | Lifted ahead of time to arm64, then loaded and run in-process | `crates/baremetal-recomp`, `crates/baremetal-rt`, `crates/baremetal-loader` |
+| System calls | Windows and console APIs reimplemented in Rust for macOS | `crates/baremetal-hle` |
 | Graphics commands (D3D12-style) | Decoded and executed on Metal | `crates/baremetal-gpu`, `crates/baremetal-metal` |
 | Shaders (GFX10 machine code) | Translated to DXIL, then converted to Metal | `crates/baremetal-shader` |
-| App, window, input | The `baremetal` binary | `apps/baremetal` |
+| App, window, input, defaults | The `baremetal` binary and StrongMetal perf defaults | `apps/baremetal` |
+| macOS Launcher | SwiftUI launcher app with presets and save manager | `apps/macos-launcher` |
 
-The project is BareMetalVI; in the code, the crates and binary are `baremetal*` and the switches `BAREMETAL_*`.
-
-The [native host index](docs/native-host.md) links to the frozen notes by topic. Every switch is listed in [`docs/switches.md`](docs/switches.md). The design of the pieces is in [`docs/architecture.md`](docs/architecture.md) and [`docs/metal-backend.md`](docs/metal-backend.md).
+Documentation: [docs/native-host.md](docs/native-host.md), [docs/switches.md](docs/switches.md), [docs/architecture.md](docs/architecture.md), and [docs/metal-backend.md](docs/metal-backend.md).
 
 ## Get it running
 
-You need:
+### Requirements
+- Apple Silicon Mac (M1 or newer) with macOS 15 or newer and ~20 GB free disk space
+- [rustup](https://rustup.rs) (not Homebrew's `rust` package)
+- Apple's free [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) 3.0 or newer
+- Your own legally obtained copy of the title's console files
 
-- an Apple Silicon Mac (M1 or newer) with macOS 15 or newer and about 20 GB free;
-- [rustup](https://rustup.rs) (not Homebrew's `rust` package);
-- Apple's free [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) 3.0 or newer;
-- your own copy of the title's console files.
+On Macs with less than 24 GB of unified memory, the runtime selects the **Series S** console profile and automatically enables StrongMetal's 16 GB low-memory profile. Macs with 32 GB+ and 14+ GPU cores default to **Series X**. Override any switch via `BAREMETAL_*` environment variables (see [docs/switches.md](docs/switches.md)).
 
-On Macs with less than 24 GB of unified memory, the launcher and runtime use Series S. Macs with 24 GB or more can use either profile.
-Automatic selects Series X on Macs with at least 32 GB of unified memory and at least 14 Apple GPU cores (Pro, Max or Ultra class).
-Automatic selects Series S on other Macs, including base chips and Macs whose GPU core count cannot be read.
-Testers can set `BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY=1` to allow an explicit Series X request below 24 GB. See [#8](https://github.com/BareMetalVI/BareMetalVI/issues/8).
-
-**1. Build.**
+### 1. Build
 
 ```bash
 tools/macos/native-setup.sh
 ```
 
-The script checks the Xcode command line tools, rustup and the Metal Shader Converter, tells you what is missing, then builds the `baremetal` binary (native arm64).
+Checks Xcode Command Line Tools, `rustup`, and Metal Shader Converter, then builds the native arm64 `baremetal` binary.
 
-**2. Run.** Point it at the folder that holds the title's main executable.
+### 2. Run
 
 ```bash
 tools/macos/run-native.sh /path/to/your/title/folder
 ```
 
-A window opens. The script presses Enter for you to get past the start screen. The log is saved under `runs/`.
+On the first run, `run-native.sh` lifts the title's x86-64 code to arm64 (`tools/macos/lift-all.sh`, ~40 minutes once per game build) and stores the lift outside the repository under `~/Library/Application Support/BareMetalVI Launcher/lift/`. Subsequent runs reuse the lift. Logs are written under `runs/`.
 
-The lifted arm64 build is the only way to run the title on a Mac. On the first run, `run-native.sh` lifts the title: `tools/macos/lift-all.sh` translates its x86-64 code to arm64 ahead of time. This takes about 40 minutes, once per game build. Later runs reuse the lift. The launcher's **Build** lifts into the same folder. The lift holds code made from the game, so it stays outside the repository (under `~/Library/Application Support/BareMetalVI Launcher/lift/`) and is never shared.
-
-**3. Run into the lit world.** Today's best picture needs these switches. The default command should be the best picture, so removing each one is milestone M1 work (see [docs/ROADMAP.md](docs/ROADMAP.md)):
-
-```bash
-BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=1 BAREMETAL_OUTPUT=1280x720 BAREMETAL_UPSCALER=6 tools/macos/run-native.sh --console series-s --seconds 480 /path/to/your/title/folder
-```
-
-Expect a black or slow window for the first minutes while shaders compile.
-
-**4. Read the run.**
+To inspect a run's frame rate, refused shaders, GPU errors, and memory:
 
 ```bash
 tools/macos/run-summary.sh
 ```
 
-It summarises the newest log: frame rate over time, refused shaders, dropped work, GPU errors and how the run ended. `run-summary.sh --compare before.log after.log` prints a before and after table for a pull request.
+### 3. Build the macOS Launcher (optional)
 
-### The launcher app
-
-**Easiest: download it.** Get `BareMetalVI-Launcher.zip` from the newest `launcher-*` release on the [Releases page](https://github.com/BareMetalVI/BareMetalVI/releases), unzip it and move **BareMetalVI Launcher.app** to Applications. The app is not notarized, so the first time right-click it and choose **Open** (or run `xattr -dr com.apple.quarantine "/Applications/BareMetalVI Launcher.app"`). Apple Silicon and macOS 14 or newer.
-
-**Or build it** from the repository root. This needs full Xcode, not only the Command Line Tools (SwiftUI's macros ship with Xcode; with the Command Line Tools alone the build stops with `plugin for module 'SwiftUIMacros' not found`). The script uses Xcode automatically when it is installed:
+Requires full Xcode (for SwiftUI macros):
 
 ```bash
 apps/macos-launcher/build-app.sh
 open "apps/macos-launcher/build/BareMetalVI Launcher.app"
 ```
 
-The launcher builds and runs the runtime from a checkout of this repository: in **Settings → Builds** point it at your clone (or let it make one).
-
-On first launch, open **Settings → General** and choose the folder that contains the main executable. If macOS asks for access to Downloads, Desktop, or Documents, allow the launcher to read the folder.
-
-Select an existing build or use **Settings → Builds** to build one. **Play** uses the selected build's defaults. **Best picture** applies the workarounds from step 3 at full render scale. **Max FPS** sets 720p at full render scale. See the [launcher guide](apps/macos-launcher/README.md) for the other presets and tester reports.
+See [apps/macos-launcher/README.md](apps/macos-launcher/README.md) for launcher presets, save importing, and tester reports.
 
 ### Controls
 
@@ -160,20 +123,16 @@ Select an existing build or use **Settings → Builds** to build one. **Play** u
 | Q, E | Shoulders |
 | Z, C | Triggers |
 
-A connected Xbox, DualShock 4 or DualSense controller works while the window is in front.
+- Xbox, DualShock 4, and DualSense controllers work automatically while the window is focused.
+- Click inside the window to capture the mouse (drives the right stick; clicks = triggers; scroll = shoulders); press Escape or switch apps to release. Set `BAREMETAL_MOUSE_LOOK=0` to disable or `BAREMETAL_MOUSE=1` for the standalone mouse device (`F12` toggles capture).
 
-Click inside the focused game window to capture the mouse. Press Escape or switch apps to release it.
-Mouse motion drives the stand-in pad's right stick. Left and right click drive the left and right triggers. Scroll up or down for the left or right shoulder.
-A physical controller takes priority when you use it. Set `BAREMETAL_MOUSE_LOOK=0` to turn off mouse look or change `BAREMETAL_MOUSE_LOOK_SENSITIVITY` to tune it.
+## Contributing & Policy
 
-For testing the separate mouse device (#611), set `BAREMETAL_MOUSE=1`. In this mode, F12 toggles capture. Use `BAREMETAL_MOUSE=only` to disable the stand-in pad.
-
-## How we work
-
-Tasks are issues; branch from `main` and open a pull request against `main`. The rules for merging, evidence, switches, docs and agents, and the commands to run before a pull request, are in [CONTRIBUTING.md](CONTRIBUTING.md). Agents read [AGENTS.md](AGENTS.md) first. Nothing from the title goes in this repository or to any outside service; `cargo xtask policy` enforces the file rules.
+Nothing from the title may ever be committed to this repository; `cargo xtask policy` enforces the asset rules. See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for build, test, and PR guidelines.
 
 ## Licence and credits
 
-Licensed under the [GPL-3.0](LICENSE). If you give anyone a build, you must give them the source too.
+Licensed under [GPL-3.0](LICENSE). If you distribute a build, you must distribute the corresponding source code.
 
-This project grew out of [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors and [VIctory for macOS](https://github.com/pragyaangaur/VIctory-macOS) by Pragyaan Gaur and contributors; their history is kept in this repository, as the licence requires. The native macOS host, the GPU host, the Metal backend and the shader translator's split-wave work were built here, by the maintainer and by everyone who sent pull requests, sweeps, traces and test runs while the project was public.
+- **StrongMetal** is a fork of [BareMetalVI](https://github.com/BareMetalVI/BareMetalVI), which grew out of [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors and [VIctory for macOS](https://github.com/pragyaangaur/VIctory-macOS) by Pragyaan Gaur and contributors.
+- Additional credits: bulbulogludemir's [VIctory-Metal](https://github.com/bulbulogludemir/VIctory-Metal) (probe tracer and structure builder lead) and `shitisix/native-victory-macos` (HLE sync, recompiler MXCSR/fastfail, `Bc2Srgb`, and shader `ftz` fixes).
