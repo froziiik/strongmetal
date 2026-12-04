@@ -899,7 +899,8 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
         None => {
             let job = start()?;
             let (tx, rx) = std::sync::mpsc::channel();
-            let signal = if mesh { capture_render_wait(wait) } else { None };
+            let signal = capture_render_wait(wait);
+            let _ = mesh;
             let deferred = signal.is_some();
             compile_later(Box::new(move || {
                 let _ = tx.send(crate::archive::Sendable(job()));

@@ -505,6 +505,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let put_off = self.shaders.put_off;
         let made = self.make_compute(shader, name);
+        #[cfg(target_os = "macos")]
+        if baremetal_metal::metal::render_compile_wait_pending() {
+            return made;
+        }
         if self.shaders.put_off == put_off {
             self.libraries.compute.insert(key, made.clone());
         }
@@ -521,6 +525,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let binding = Binding { name: name.into(), ..Binding::of(shader) };
         let made = self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), self.compile_wait);
         match made {
+            #[cfg(target_os = "macos")]
+            Ok(None) if baremetal_metal::metal::render_compile_wait_pending() => Pipe::Refused(why::PUT_OFF_COMPILE),
             Ok(None) => self.put_off(),
             Ok(Some(pso)) => {
                 self.shaders.pipelines += 1;

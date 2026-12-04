@@ -5020,6 +5020,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if freed < target_free && !idle_targets.is_empty() {
                 to_evict.extend(choose_evictions(idle_targets, target_free - freed));
             }
+            // Amortize large eviction bursts across submissions so `TITLE` is not held for 200+ ms.
+            const MAX_EVICT_PER_CHECK: usize = 64;
+            let truncated = !cfg!(test) && to_evict.len() > MAX_EVICT_PER_CHECK;
+            if truncated {
+                to_evict.truncate(MAX_EVICT_PER_CHECK);
+            }
             for key in to_evict {
                 let t = self.textures.get(&key).expect("a candidate");
                 let bytes = t.host_bytes;
@@ -5031,7 +5037,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 BUDGET_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 BUDGET_TRACE[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
             }
-            self.budget.next_check = serial + RECHECK;
+            self.budget.next_check = serial + if truncated { 1 } else { RECHECK };
         }
         if trace {
             self.budget.logged = Some(std::time::Instant::now());

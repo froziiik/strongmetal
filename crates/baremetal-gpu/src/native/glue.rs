@@ -2710,8 +2710,26 @@ fn defer_translations<'a>(shaders: impl IntoIterator<Item = &'a Arc<crate::pipel
 }
 
 /// What the current frame has left of its budget for new pipelines (zero: spent).
+/// After boot (`frame >= 300`), `BAREMETAL_FIRST_BIND_BUDGET_MS` caps per-frame pipeline compile
+/// stalls so cold world shaders compile asynchronously on background threads instead of freezing
+/// a frame for 10 seconds (0.1 FPS).
 fn frame_left() -> std::time::Duration {
-    BUDGET.lock().unwrap_or_else(|e| e.into_inner()).left(crate::frame::current(), std::time::Instant::now(), crate::prewarm::FIRST_BIND_BUDGET)
+    let frame = crate::frame::current();
+    let budget = if !cfg!(test) && frame >= 300 {
+        static CAP_MS: OnceLock<Option<u64>> = OnceLock::new();
+        match *CAP_MS.get_or_init(|| {
+            std::env::var("BAREMETAL_FIRST_BIND_BUDGET_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+        }) {
+            Some(ms) => std::time::Duration::from_millis(ms),
+            None => crate::prewarm::FIRST_BIND_BUDGET,
+        }
+    } else {
+        crate::prewarm::FIRST_BIND_BUDGET
+    };
+    BUDGET.lock().unwrap_or_else(|e| e.into_inner()).left(frame, std::time::Instant::now(), budget)
 }
 
 /// [`frame_left`] for tests, which read it to see whether a compile spent its frame.
@@ -3948,8 +3966,12 @@ fn with_compute_dispatch(
     translate: impl Fn(ComputeDispatch, &crate::pipeline::Shader),
     record: impl FnOnce(&mut MetalTitle, &mut MetalList, Pipe<Metal>, Option<std::time::Instant>),
 ) {
+    enum ComputePrep {
+        Translate(std::sync::Arc<crate::pipeline::Shader>),
+        Metal(baremetal_metal::metal::RenderCompileWait),
+    }
     let mut record = Some(record);
-    while let Some(Some(shader)) = with_list(this, |t, l| {
+    while let Some(Some(prep)) = with_list(this, |t, l| {
         if skip_builder_dispatches(l.pipeline, count) {
             if count != 0 {
                 flow_snap_compute_missed(l, "dropped (builder policy)");
@@ -3973,7 +3995,7 @@ fn with_compute_dispatch(
         {
             // The BVH builder must run each stage, including when the frame is out of budget.
             if crate::pipeline::is_builder(l.pipeline as This) || !frame_left().is_zero() {
-                return Some(shader);
+                return Some(ComputePrep::Translate(shader));
             }
             match kind {
                 ComputeDispatch::Groups => defer_translations([&shader]),
@@ -3985,10 +4007,14 @@ fn with_compute_dispatch(
             }
             Pipe::Refused(why::PUT_OFF_TRANSLATION)
         } else {
-            match kind {
+            let (pso, wait) = baremetal_metal::metal::defer_render_compile(|| match kind {
                 ComputeDispatch::Groups => pipe(t, l.pipeline, &TargetFormats::default(), false, false),
                 ComputeDispatch::Threads => thread_pipe(t, l.pipeline),
+            });
+            if let Some(wait) = wait {
+                return Some(ComputePrep::Metal(wait));
             }
+            pso
         };
         if let Pipe::Refused(reason) = &pso {
             pipeline_trace::record(Work::Compute, Skip::from_reason(reason), count);
@@ -3996,7 +4022,10 @@ fn with_compute_dispatch(
         record.take().unwrap()(t, l, pso, lookup_started);
         None
     }) {
-        translate(kind, &shader);
+        match prep {
+            ComputePrep::Translate(shader) => translate(kind, &shader),
+            ComputePrep::Metal(wait) => wait.wait(),
+        }
     }
 }
 
@@ -4189,15 +4218,14 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
         // vertex program exports primitives is made for this dispatch's targets by `guess`.
         // Both are mesh pipelines of the host: `Pipe::Render` with a mesh thread-group size.
         let (made, wait) = baremetal_metal::metal::defer_render_compile(|| {
-            pipe_lookup(t, identity.0, &identity.1, false, false, resuming)
+            match pipe_lookup(t, identity.0, &identity.1, false, false, resuming) {
+                Pipe::Guess(g) if l.targets_ready => guess(t, l, &g, false, false),
+                p => p,
+            }
         });
         if let Some(wait) = wait {
             return Some((identity, MeshPreparation::Metal(wait)));
         }
-        let made = match made {
-            Pipe::Guess(g) if l.targets_ready => guess(t, l, &g, false, false),
-            p => p,
-        };
         let failure = match made {
             Pipe::Render(pso, binding) if l.targets_ready && pso.mesh_threads().is_some() => {
                 // A mesh shader declares its own topology and ignores the list's.
@@ -5509,7 +5537,7 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool, one:
     let put_off = t.shaders.put_off;
     let made = t.render_pipe(vs, g.ps.as_deref(), &state, &g.name);
     // Put off, it is asked for again at every draw until Metal has made it: logged once made.
-    if t.shaders.put_off == put_off {
+    if t.shaders.put_off == put_off && !baremetal_metal::metal::render_compile_wait_pending() {
         tracing::info!(name = %g.name, ?reads, targets = ?l.targets, strides = ?l.strides, "guessed pipeline");
         if tracing_targets() {
             tracing::info!(name = %g.name, ?state, depth_test = ?state.depth_test(), stencil = ?state.stencil(), cull = ?state.cull(), color = ?state.color_state(), "guessed pipeline state");
@@ -5711,6 +5739,9 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, 
         }
     };
     let Pipe::Render(pso, binding) = made else {
+        if baremetal_metal::metal::render_compile_wait_pending() {
+            return None;
+        }
         dropped_for("a draw without a host render pipeline", match made {
             Pipe::Refused(reason) => {
                 pipeline_trace::record(Work::Draw, Skip::from_reason(reason), records);
@@ -5784,9 +5815,12 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
     if super::list_local::try_draw_instanced(this, vertices, instances, first, first_instance) {
         return;
     }
-    with_list(this, |t, l| {
+    while let Some(Some(wait)) = with_list(this, |t, l| {
         let previous_len = l.list.cmds_len();
-        let made = graphics(t, l, false, false, 1);
+        let (made, wait) = baremetal_metal::metal::defer_render_compile(|| graphics(t, l, false, false, 1));
+        if let Some(wait) = wait {
+            return Some(wait);
+        }
         if flow_capturing() {
             trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("draw vertices {vertices} instances {instances} first {first} first_instance {first_instance}"));
         }
@@ -5819,7 +5853,10 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
                 Err(e) => tracing::warn!(error = %e, "draw"),
             }
         }
-    });
+        None
+    }) {
+        wait.wait();
+    }
 }
 
 /// A direct mesh dispatch (`DispatchMesh`, or `DispatchMeshX` without an argument address): the
@@ -5835,10 +5872,13 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
     if super::list_local::try_draw_indexed(this, indices, instances, first, base, first_instance) {
         return;
     }
-    with_list(this, |t, l| {
+    while let Some(Some(wait)) = with_list(this, |t, l| {
         let previous_len = l.list.cmds_len();
         let one = l.topology == 17 && one_rect_indices(l);
-        let made = graphics(t, l, false, one, 1);
+        let (made, wait) = baremetal_metal::metal::defer_render_compile(|| graphics(t, l, false, one, 1));
+        if let Some(wait) = wait {
+            return Some(wait);
+        }
         if flow_capturing() {
             trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("indexed indices {indices} instances {instances} first {first} base {base}"));
         }
@@ -5854,7 +5894,7 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
                     }
                     Err(e) => tracing::warn!(error = %e, "indexed rectangle draw"),
                 }
-                return;
+                return None;
             }
             if rect || l.topology == 17 {
                 // Indexed expansion also needs the other two indices, not just a vertex ID.
@@ -5864,7 +5904,7 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
                     pass_note_op(l, "DROPPED-indexed-rect-list", None, None);
                 }
                 trace_drop(l);
-                return;
+                return None;
             }
             match l.list.draw_indexed_instanced(indices, instances, first, base, first_instance) {
                 Ok(()) => {
@@ -5876,7 +5916,10 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
                 Err(e) => tracing::warn!(error = %e, "indexed draw"),
             }
         }
-    });
+        None
+    }) {
+        wait.wait();
+    }
 }
 
 /// `ExecuteIndirect` of a single-command signature: `max` draws or dispatches, record `i` at title
@@ -5997,7 +6040,13 @@ pub(crate) fn execute_indirect(
             }
             let mut start = std::time::Instant::now();
             let one = |l: &MetalList| command == Command::DrawIndexed && l.topology == 17 && one_rect_indices(l);
-            with_list(this, |t, l| match (start = std::time::Instant::now(), graphics(t, l, false, one(l), max)).1 {
+            while let Some(Some(wait)) = with_list(this, |t, l| {
+                start = std::time::Instant::now();
+                let (made, wait) = baremetal_metal::metal::defer_render_compile(|| graphics(t, l, false, one(l), max));
+                if let Some(wait) = wait {
+                    return Some(wait);
+                }
+                match made {
                 // shortcut: an indexed rectangle list is drawn only when its index buffer holds one
                 // rectangle (`one_rect_indices`), as directly.
                 Some(rect) if (rect || l.topology == 17) && command == Command::DrawIndexed && !(rect && one(l)) => {
@@ -6009,7 +6058,7 @@ pub(crate) fn execute_indirect(
                         pass_note_op(l, &format!("DROPPED-indirect-rect-list n={max}"), None, None);
                     }
                     trace_drop(l);
-                    true
+                    None
                 }
                 Some(rect) => {
                     let found = std::time::Instant::now();
@@ -6038,7 +6087,7 @@ pub(crate) fn execute_indirect(
                                 Err(e) => tracing::warn!(error = %e, "indirect draw"),
                             }
                         }
-                        return true;
+                        return None;
                     }
                     let r = l.list.indirect_records(at(0), stride, max, count, |l, r, c| match c {
                         // As a direct one: four-vertex instances, the record rewritten on the GPU.
@@ -6054,11 +6103,13 @@ pub(crate) fn execute_indirect(
                         }
                         Err(e) => tracing::warn!(error = %e, "indirect draw"),
                     }
-                    true
+                    None
                 }
-                None => true,
-            })
-            .unwrap_or(true)
+                None => None,
+            }}) {
+                wait.wait();
+            }
+            true
         }
     }
 }

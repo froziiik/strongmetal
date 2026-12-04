@@ -1515,8 +1515,8 @@ impl Metal {
             ranges: Vec<(usize, usize, bool, u8)>,
         }
 
-        let mut samplers: Vec<(&'a Heap, u8)> = Vec::new();
-        let mut resources: Vec<ResPlan<'a>> = Vec::new();
+        let mut samplers: Vec<(&'a Heap, u8)> = Vec::with_capacity(2);
+        let mut resources: Vec<ResPlan<'a>> = Vec::with_capacity(2);
         for (heaps, access, first_bit) in cmds {
             if let Some(sh) = heaps.sampler
                 && sh.set.is_none()
@@ -5420,6 +5420,9 @@ impl Metal {
         if let Some(o) = order {
             o.wait_compute(&e);
         }
+        let mut scratch = self.encoder_scratch.borrow_mut();
+        scratch.clear();
+        let EncoderScratch { used, res_batch, root_scratch } = &mut *scratch;
         self.use_heaps_encoder(
             active
                 .iter()
@@ -5429,6 +5432,9 @@ impl Metal {
                 if let Some(ptr) = NonNull::new(slice.as_ptr().cast_mut()) {
                     // SAFETY: `slice` holds live non-null `MTLResource` pointers retained by `Heap`.
                     unsafe { e.useResources_count_usage(ptr, slice.len(), usage) };
+                    for r in slice {
+                        let _ = used.need(r.as_ptr() as usize, usage.0, 0);
+                    }
                 }
             },
         );
@@ -5442,9 +5448,6 @@ impl Metal {
         let mut bound_pso: Option<usize> = None;
         let mut bound_heaps: [Option<usize>; 2] = [None, None];
         let mut last_heaps = None;
-        let mut scratch = self.encoder_scratch.borrow_mut();
-        scratch.clear();
-        let EncoderScratch { used, res_batch, root_scratch } = &mut *scratch;
         for (idx, &(d, barrier_before)) in active.iter().enumerate() {
             let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
             let gated = if batch_gates {
@@ -5901,6 +5904,11 @@ impl Metal {
             }
             Some(first_bit)
         };
+        // What this encoder was last given: Metal keeps it across draws and pipeline changes.
+        let mut sent = SentRender::default();
+        let mut scratch = self.encoder_scratch.borrow_mut();
+        scratch.clear();
+        let EncoderScratch { used, res_batch, root_scratch } = &mut *scratch;
         self.use_heaps_encoder(
             rp.draws
                 .iter()
@@ -5911,14 +5919,12 @@ impl Metal {
                     let stages = render_stages(stage_bits);
                     // SAFETY: `slice` holds live non-null `MTLResource` pointers retained by `Heap`.
                     unsafe { e.useResources_count_usage_stages(ptr, slice.len(), usage, stages) };
+                    for r in slice {
+                        let _ = used.need(r.as_ptr() as usize, usage.0, stages.0);
+                    }
                 }
             },
         );
-        // What this encoder was last given: Metal keeps it across draws and pipeline changes.
-        let mut sent = SentRender::default();
-        let mut scratch = self.encoder_scratch.borrow_mut();
-        scratch.clear();
-        let EncoderScratch { used, res_batch, root_scratch } = &mut *scratch;
         for (k, d) in rp.draws.iter().enumerate() {
             // The stage that reads the draw's buffers before the pixel shader.
             let first = match (d.pipeline.mesh.is_some(), d.call) {

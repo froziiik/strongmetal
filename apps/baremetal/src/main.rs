@@ -675,19 +675,23 @@ fn apply_perf_defaults() {
         ("BAREMETAL_PLAIN_READS", "1"),
         ("BAREMETAL_MIRROR_CACHE_KEEP", "1"),
         ("BAREMETAL_FAST_HASH", "1"),
+        ("BAREMETAL_TEXTURE_HELPERS", "1"),
         ("BAREMETAL_PACKET_PREP", "1"),
         ("BAREMETAL_FRAME_GENERATION_OVERLAP", "1"),
         ("BAREMETAL_DSTORAGE_REUSE_FILE_INPUT", "1"),
         ("BAREMETAL_NATIVE_NO_APPNAP", "1"),
+        ("BAREMETAL_TITLE_QOS", "all"),
     ];
     const LOW_MEM: &[(&str, &str)] = &[
         ("BAREMETAL_METAL_RESIDENCY_SETS", "0"),
         ("BAREMETAL_METAL_TEXTURE_BUDGET_MB", "512"),
         ("BAREMETAL_TEXTURE_DROP_TOP_MIP", "2"),
         ("BAREMETAL_TEXTURE_VOLUME_MIPS", "1"),
+        ("BAREMETAL_OUTPUT", "1280x720"),
+        ("BAREMETAL_RENDER_SCALE", "0.5"),
         ("BAREMETAL_WINDOW_MAX", "854x480"),
         ("BAREMETAL_PREWARM_WORKERS", "2"),
-        ("BAREMETAL_TEXTURE_SCAN_MBPS", "100"),
+        ("BAREMETAL_TEXTURE_SCAN_MBPS", "32"),
         ("BAREMETAL_MIRROR_CACHE_LIMIT", "8192"),
     ];
     let set_if_unset = |pairs: &[(&str, &str)]| {

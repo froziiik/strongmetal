@@ -552,7 +552,7 @@ impl PoolTable {
         if out.is_empty() || out.len() > PLAIN_READ_MAX {
             return false;
         }
-        self.with_linear_mapping(addr as u64, out.len() as u64, |pool, src, _| {
+        if self.with_linear_mapping(addr as u64, out.len() as u64, |pool, src, _| {
             if pool.base == 0 {
                 return false;
             }
@@ -564,6 +564,58 @@ impl PoolTable {
             unsafe { copy_volatile(src, out) };
             true
         }) == Some(true)
+        {
+            return true;
+        }
+        // Fallback for reads spanning multiple non-contiguous pool mappings (up to 8 runs) while
+        // still avoiding a kernel `mach_vm_read_overwrite` syscall.
+        let Some(end) = addr.checked_add(out.len()) else { return false };
+        let g = self.read();
+        let before = g
+            .maps
+            .range(..addr)
+            .next_back()
+            .filter(|&(&a, m)| a.saturating_add(m.len) > addr);
+        let mut runs = [(std::ptr::null::<u8>(), 0usize, 0usize); 8];
+        let mut count = 0usize;
+        let mut cur = addr;
+        for (&a, m) in before.into_iter().chain(g.maps.range(addr..end)) {
+            if a > cur {
+                return false;
+            }
+            let Some(pool) = g.pools.get(&m.pool) else { return false };
+            if pool.base == 0 || m.len == 0 {
+                return false;
+            }
+            let start = cur.max(a);
+            let stop = end.min(a.saturating_add(m.len));
+            if start >= stop {
+                continue;
+            }
+            let off = m.offset.checked_add(start - a);
+            let len = stop - start;
+            let Some(off) = off.filter(|&o| o.checked_add(len).is_some_and(|e| e <= pool.len)) else {
+                return false;
+            };
+            if count == runs.len() {
+                return false;
+            }
+            runs[count] = ((pool.base + off) as *const u8, start - addr, len);
+            count += 1;
+            cur = stop;
+            if cur == end {
+                break;
+            }
+        }
+        if cur != end {
+            return false;
+        }
+        for &(src, dst_off, len) in &runs[..count] {
+            // SAFETY: each run is verified inside a live pool's read-write mapping while `g` is
+            // held, and `dst_off..dst_off + len` lies within `out`.
+            unsafe { copy_volatile(src, &mut out[dst_off..dst_off + len]) };
+        }
+        true
     }
 
     /// Bytes of `[addr, addr + len)` currently mapped in a live pool, coalescing adjacent
@@ -1278,5 +1330,28 @@ mod plain_read_cost {
 
         t.unmapped(0x10_0000, 4096);
         assert_eq!(t.signature(0x10_0000, 4096), None);
+    }
+
+    #[test]
+    fn read_plain_spans_non_contiguous_pool_runs_and_rejects_gaps() {
+        let pool_a = vec![0xAAu8; 4096];
+        let pool_b = vec![0xBBu8; 4096];
+        let t = PoolTable::default();
+        let pa = PoolInfo { id: 1, base: pool_a.as_ptr() as usize, len: pool_a.len(), memory_entry: None };
+        let pb = PoolInfo { id: 2, base: pool_b.as_ptr() as usize, len: pool_b.len(), memory_entry: None };
+        t.pool_created(&pa);
+        t.pool_created(&pb);
+        t.mapped(0x20_0000, 4096, &pa, 0);
+        t.mapped(0x20_1000, 4096, &pb, 0);
+
+        let mut out = [0u8; 32];
+        assert!(t.read_plain(0x20_0ff0, &mut out));
+        assert_eq!(&out[..16], &[0xAAu8; 16]);
+        assert_eq!(&out[16..], &[0xBBu8; 16]);
+
+        // Unmapped gap leaves `out` untouched and returns false.
+        let mut gap = [0xCCu8; 32];
+        assert!(!t.read_plain(0x20_1ff0, &mut gap));
+        assert_eq!(gap, [0xCCu8; 32]);
     }
 }
