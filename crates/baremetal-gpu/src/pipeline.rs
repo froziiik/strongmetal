@@ -298,7 +298,7 @@ impl Shader {
         let builder = if stage == "compute" { builder_container(bytes) } else { (false, false) };
         #[cfg(target_os = "macos")]
         let already_kept = !cfg!(test)
-            && baremetal_metal::low_memory_host()
+            && baremetal_core::switches::EXTREME_RAM_OPT.on()
             && crate::prewarm::kept_dir()
                 .as_deref()
                 .is_some_and(|d| d.join(&hash).is_file());

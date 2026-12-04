@@ -253,6 +253,8 @@ super::switches! {
         "`<dir>,<seconds>,...`: at each time, writes the title memory behind drawn 8-bit colour targets as images", requires TRACE_TARGETS;
     DUMP_WRITERS: List = "unset", Gpu, Deprecated, Value,
         "Comma list of shader hash substrings: logs the buffers their pipelines write (Windows host only)", requires DUMP_TARGETS;
+    EXTREME_RAM_OPT: Bool = "off", Gpu, Experimental, Number,
+        "Opt-in extreme RAM profile: 1280x720 at 0.5x scale, 32 MB/s scan, zero-RAM kept shaders";
     FAULT_TRACKING: Enum = "auto", Gpu, Deprecated, Value,
         "`1` forces title write-fault tracking on, `0` off; other values: on unless under Rosetta (Windows host only)";
     FAST_HASH: Bool = "off", Gpu, Experimental, OnlyOne,

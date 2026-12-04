@@ -687,6 +687,16 @@ fn apply_perf_defaults() {
         ("BAREMETAL_METAL_TEXTURE_BUDGET_MB", "512"),
         ("BAREMETAL_TEXTURE_DROP_TOP_MIP", "2"),
         ("BAREMETAL_TEXTURE_VOLUME_MIPS", "1"),
+        ("BAREMETAL_WINDOW_MAX", "854x480"),
+        ("BAREMETAL_PREWARM_WORKERS", "2"),
+        ("BAREMETAL_TEXTURE_SCAN_MBPS", "100"),
+        ("BAREMETAL_MIRROR_CACHE_LIMIT", "8192"),
+    ];
+    const EXTREME_RAM_OPT: &[(&str, &str)] = &[
+        ("BAREMETAL_METAL_RESIDENCY_SETS", "0"),
+        ("BAREMETAL_METAL_TEXTURE_BUDGET_MB", "512"),
+        ("BAREMETAL_TEXTURE_DROP_TOP_MIP", "2"),
+        ("BAREMETAL_TEXTURE_VOLUME_MIPS", "1"),
         ("BAREMETAL_OUTPUT", "1280x720"),
         ("BAREMETAL_RENDER_SCALE", "0.5"),
         ("BAREMETAL_WINDOW_MAX", "854x480"),
@@ -703,6 +713,9 @@ fn apply_perf_defaults() {
         }
     };
     set_if_unset(ALWAYS);
+    if baremetal_core::switches::EXTREME_RAM_OPT.on() {
+        set_if_unset(EXTREME_RAM_OPT);
+    }
     if is_low_memory_mac() {
         set_if_unset(LOW_MEM);
     }
